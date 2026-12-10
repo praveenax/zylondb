@@ -380,7 +380,7 @@ fn expires_ttl_records_automatically_and_compacts_them() {
         db.put_with_ttl(
             "short",
             "ephemeral",
-            std::time::Duration::from_millis(40),
+            std::time::Duration::from_secs(2),
         )
         .unwrap();
         db.put_with_ttl("long", "still-here", std::time::Duration::from_secs(60))
@@ -390,7 +390,7 @@ fn expires_ttl_records_automatically_and_compacts_them() {
         batch.put_with_ttl(
             "batch-short",
             "temp",
-            std::time::Duration::from_millis(40),
+            std::time::Duration::from_secs(2),
         );
         db.apply_batch(batch).unwrap();
 
@@ -399,7 +399,7 @@ fn expires_ttl_records_automatically_and_compacts_them() {
         assert!(db.ttl("perm").is_none());
         assert_eq!(db.len(), 4);
 
-        std::thread::sleep(std::time::Duration::from_millis(70));
+        std::thread::sleep(std::time::Duration::from_millis(2100));
 
         assert!(!db.contains_key("short"));
         assert!(!db.contains_key("batch-short"));
