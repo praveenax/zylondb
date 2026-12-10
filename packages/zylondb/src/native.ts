@@ -17,16 +17,21 @@ type DispatchResponse<T> =
 const require = createRequire(import.meta.url);
 const here = dirname(fileURLToPath(import.meta.url));
 
+export function getPlatformBinaryName(
+  platform: string = process.platform,
+  arch: string = process.arch
+): string {
+  return `zylon_node.${platform}-${arch}.node`;
+}
+
 function loadNativeAddon(): NativeAddon {
+  const platformBinary = getPlatformBinaryName();
   const candidates = [
     ...(process.env.ZYLON_NATIVE_PATH ? [resolve(process.env.ZYLON_NATIVE_PATH)] : []),
+    resolve(here, "../native", platformBinary),
     resolve(here, "../native/zylon_node.node"),
-    resolve(here, "../../../target/release/zylon_node.dll"),
-    resolve(here, "../../../target/debug/zylon_node.dll"),
-    resolve(here, "../../../target/release/libzylon_node.so"),
-    resolve(here, "../../../target/debug/libzylon_node.so"),
-    resolve(here, "../../../target/release/libzylon_node.dylib"),
-    resolve(here, "../../../target/debug/libzylon_node.dylib"),
+    resolve(here, "../../../target/release/zylon_node.node"),
+    resolve(here, "../../../target/debug/zylon_node.node"),
   ];
 
   for (const candidate of candidates) {

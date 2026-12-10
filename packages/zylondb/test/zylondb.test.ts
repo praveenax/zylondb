@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ZylonDB, ZylonError } from "../src/index.ts";
+import { getPlatformBinaryName } from "../src/native.ts";
 
 interface User {
   _id?: string;
@@ -120,4 +121,10 @@ test("ZylonDB TypeScript SDK end-to-end CRUD, query, index, and error mapping", 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("resolves platform-specific prebuilt native binary names", () => {
+  assert.equal(getPlatformBinaryName("win32", "x64"), "zylon_node.win32-x64.node");
+  assert.equal(getPlatformBinaryName("darwin", "arm64"), "zylon_node.darwin-arm64.node");
+  assert.equal(getPlatformBinaryName("linux", "x64"), "zylon_node.linux-x64.node");
 });

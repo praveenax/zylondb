@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Build native addon (release)
+        run: cargo build --release -p zylon-node
+
+      - name: Stage native addon (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p packages/zylondb/native
+          cp target/release/libzylon_node.so packages/zylondb/native/zylon_node.linux-x64.node
+
+      - name: Stage native addon (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p packages/zylondb/native
+          ARCH=$(node -p "process.arch")
+          cp target/release/libzylon_node.dylib "packages/zylondb/native/zylon_node.darwin-${ARCH}.node"
+
+      - name: Stage native addon (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force packages/zylondb/native | Out-Null
+          Copy-Item target/release/zylon_node.dll packages/zylondb/native/zylon_node.win32-x64.node -Force
+
+      - name: Run Node.js test suites
+        run: node --test packages/zylondb/test/zylondb.test.ts packages/zylondb-cli/test/cli.test.ts packages/zylondb-mcp/test/mcp.test.ts packages/zylondb-gui/test/gui.test.ts
