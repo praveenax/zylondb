@@ -20,6 +20,8 @@ test("Windows GUI server manages databases, settings, documents, and stats", asy
     assert.equal(htmlRes.status, 200);
     const html = await htmlRes.text();
     assert.match(html, /Zylon<span>DB<\/span> Studio/);
+    assert.match(html, /Connect App/);
+    assert.match(html, /ZylonDB\.open/);
 
     // 2. Add / open a new database
     const openRes = await fetch(`${base}/api/databases/open`, {

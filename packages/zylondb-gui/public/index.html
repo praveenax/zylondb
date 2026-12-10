@@ -307,6 +307,7 @@
       <div class="tab active" data-tab="data" onclick="switchTab('data')">Data Explorer</div>
       <div class="tab" data-tab="stats" onclick="switchTab('stats')">Database Stats</div>
       <div class="tab" data-tab="settings" onclick="switchTab('settings')">Settings</div>
+      <div class="tab" data-tab="connect" onclick="switchTab('connect')">Connect App</div>
     </div>
 
     <div class="content">
@@ -361,6 +362,37 @@
 
           <div></div>
           <div><button onclick="saveSettings()">Save & Apply Settings</button></div>
+        </div>
+      </section>
+
+      <section id="tab-connect" style="display:none">
+        <div style="display:flex; flex-direction:column; gap:16px; max-width:820px">
+          <div class="card">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px">
+              <strong>Step 1: Build &amp; Stage Native Rust Addon (One-Time Setup)</strong>
+              <button class="secondary" onclick="copyText('step1Code')">Copy</button>
+            </div>
+            <div class="label" style="margin-bottom:8px">Run in the ZylonDB repository root before starting your Node.js app (Node.js 22+ required):</div>
+            <pre id="step1Code" style="background:var(--bg); padding:12px; border-radius:6px; border:1px solid var(--border)"></pre>
+          </div>
+
+          <div class="card">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px">
+              <strong>Step 2: Connect from Your TypeScript / Node.js Application</strong>
+              <button class="secondary" onclick="copyText('step2Code')">Copy</button>
+            </div>
+            <div class="label" style="margin-bottom:8px">Note: ZylonDB holds an exclusive lock on the directory while open. Close it in Studio before running your app against the same path.</div>
+            <pre id="step2Code" style="background:var(--bg); padding:12px; border-radius:6px; border:1px solid var(--border)"></pre>
+          </div>
+
+          <div class="card">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px">
+              <strong>Step 3: Connect via CLI, REPL, or MCP Server</strong>
+              <button class="secondary" onclick="copyText('step3Code')">Copy</button>
+            </div>
+            <div class="label" style="margin-bottom:8px">Inspect data from the terminal or expose this database to an AI agent via MCP:</div>
+            <pre id="step3Code" style="background:var(--bg); padding:12px; border-radius:6px; border:1px solid var(--border)"></pre>
+          </div>
         </div>
       </section>
     </div>
@@ -419,9 +451,67 @@
       document.querySelectorAll(".tab").forEach((t) => {
         t.classList.toggle("active", t.dataset.tab === name);
       });
-      ["data", "stats", "settings"].forEach((s) => {
+      ["data", "stats", "settings", "connect"].forEach((s) => {
         document.getElementById("tab-" + s).style.display = s === name ? "block" : "none";
       });
+      if (name === "connect") renderConnectSteps();
+    }
+
+    function copyText(elementId) {
+      const text = document.getElementById(elementId).textContent;
+      navigator.clipboard.writeText(text).then(() => toast("Copied to clipboard"));
+    }
+
+    function renderConnectSteps() {
+      const dbPath = state.activeDb || "./data";
+      const escapedPath = dbPath.replace(/\\/g, "\\\\");
+      const colName = state.activeCollection || "users";
+      const activeEntry = state.databases.find((d) => d.path === state.activeDb);
+      const settings = activeEntry ? activeEntry.settings : {
+        syncPolicy: "always",
+        syncIntervalMs: 1000,
+        maxSegmentBytes: 4194304,
+        autoCompactThreshold: 4,
+      };
+
+      document.getElementById("step1Code").textContent =
+`cargo build --release -p zylon-node
+Copy-Item target\\release\\zylon_node.dll packages\\zylondb\\native\\zylon_node.node -Force`;
+
+      const intervalLine = settings.syncPolicy === "periodic"
+        ? `\n  syncIntervalMs: ${settings.syncIntervalMs},`
+        : "";
+      document.getElementById("step2Code").textContent =
+`import { ZylonDB } from "./packages/zylondb/src/index.ts";
+
+const db = await ZylonDB.open("${escapedPath}", {
+  syncPolicy: "${settings.syncPolicy}",${intervalLine}
+  maxSegmentBytes: ${settings.maxSegmentBytes},
+  autoCompactThreshold: ${settings.autoCompactThreshold === null ? "null" : settings.autoCompactThreshold},
+});
+
+const ${colName} = db.collection("${colName}");
+
+// Store a document
+const saved = await ${colName}.insert({ name: "Alice", active: true });
+
+// Query documents
+const rows = await ${colName}
+  .where("active")
+  .eq(true)
+  .limit(20)
+  .get();
+
+console.log(rows);
+await db.close();`;
+
+      document.getElementById("step3Code").textContent =
+`# Inspect stats & launch interactive REPL
+node packages\\zylondb-cli\\src\\cli.ts stats "${dbPath}"
+node packages\\zylondb-cli\\src\\cli.ts repl "${dbPath}"
+
+# Start MCP stdio server for AI agents
+node packages\\zylondb-mcp\\src\\server.ts`;
     }
 
     async function loadDatabases() {
@@ -550,6 +640,7 @@
       document.getElementById("cfgMaxSegment").value = s.maxSegmentBytes;
       document.getElementById("cfgAutoCompact").value = s.autoCompactThreshold ?? "";
 
+      renderConnectSteps();
       await loadDocuments();
     }
 
