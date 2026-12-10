@@ -19,21 +19,21 @@ dependencies = [
 
 [[package]]
 name = "zylon-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "crc32fast",
 ]
 
 [[package]]
 name = "zylon-index"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "zylon-storage",
 ]
 
 [[package]]
 name = "zylon-node"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "zylon-core",
  "zylon-index",
@@ -43,7 +43,7 @@ dependencies = [
 
 [[package]]
 name = "zylon-query"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "zylon-index",
  "zylon-storage",
@@ -51,7 +51,7 @@ dependencies = [
 
 [[package]]
 name = "zylon-storage"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "zylon-core",
 ]
