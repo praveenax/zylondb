@@ -1,0 +1,11 @@
+{
+  "name": "zylondb-cli-sample",
+  "version": "1.0.0",
+  "description": "Sample Node.js CLI tool for testing a ZylonDB database",
+  "type": "module",
+  "scripts": {
+    "start": "node ./index.ts",
+    "demo": "node ./index.ts demo"
+  },
+  "license": "MIT"
+}

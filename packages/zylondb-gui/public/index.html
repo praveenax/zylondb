@@ -376,10 +376,10 @@
         <div style="display:flex; flex-direction:column; gap:16px; max-width:820px">
           <div class="card">
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px">
-              <strong>Step 1: Build &amp; Stage Native Rust Addon (One-Time Setup)</strong>
+              <strong>Step 1: Install Published Package</strong>
               <button class="secondary" onclick="copyText('step1Code')">Copy</button>
             </div>
-            <div class="label" style="margin-bottom:8px">Run in the ZylonDB repository root before starting your Node.js app (Node.js 22+ required):</div>
+            <div class="label" style="margin-bottom:8px">Install the published npm package in your Node.js / TypeScript project (or Cargo crates for Rust):</div>
             <pre id="step1Code" style="background:var(--bg); padding:12px; border-radius:6px; border:1px solid var(--border)"></pre>
           </div>
 
@@ -483,14 +483,17 @@
       };
 
       document.getElementById("step1Code").textContent =
-`cargo build --release -p zylon-node
-Copy-Item target\\release\\zylon_node.dll packages\\zylondb\\native\\zylon_node.node -Force`;
+`# Node.js / TypeScript
+npm install zylondb
+
+# Rust (Cargo.toml)
+cargo add zylon-core zylon-storage zylon-index zylon-query`;
 
       const intervalLine = settings.syncPolicy === "periodic"
         ? `\n  syncIntervalMs: ${settings.syncIntervalMs},`
         : "";
       document.getElementById("step2Code").textContent =
-`import { ZylonDB } from "./packages/zylondb/src/index.ts";
+`import { ZylonDB } from "zylondb";
 
 const db = await ZylonDB.open("${escapedPath}", {
   syncPolicy: "${settings.syncPolicy}",${intervalLine}
@@ -515,11 +518,11 @@ await db.close();`;
 
       document.getElementById("step3Code").textContent =
 `# Inspect stats & launch interactive REPL
-node packages\\zylondb-cli\\src\\cli.ts stats "${dbPath}"
-node packages\\zylondb-cli\\src\\cli.ts repl "${dbPath}"
+npx zylondb-cli stats "${dbPath}"
+npx zylondb-cli repl "${dbPath}"
 
 # Start MCP stdio server for AI agents
-node packages\\zylondb-mcp\\src\\server.ts`;
+npx zylondb-mcp`;
     }
 
     async function loadDatabases() {
