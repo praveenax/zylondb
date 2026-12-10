@@ -16,10 +16,10 @@ This checklist tracks implemented capabilities and planned features across the Z
 - [x] Storage statistics: `stats` (live key count, file size, live bytes, reclaimable bytes)
 - [x] Batched writes: `WriteBatch` (`put`, `delete`, `apply_batch`) with single `sync_all` flush
 - [x] Log compaction: `compact` to reclaim space from overwritten and deleted records
+- [x] Configurable sync policy (`SyncPolicy::Always`, `SyncPolicy::Batch`, `SyncPolicy::Periodic`, `SyncPolicy::Never`) with explicit `sync()`
+- [x] Key-value TTL / automatic record expiration (`put_with_ttl`, `WriteBatch::put_with_ttl`, `ttl`, `purge_expired`)
 
 ### Planned
-- [ ] Configurable sync policy (`SyncPolicy::Always`, `SyncPolicy::Batch`, `SyncPolicy::Periodic`)
-- [ ] Key-value TTL / automatic record expiration
 - [ ] Snapshots & point-in-time backup export
 - [ ] Multi-file segmented WAL with background compaction
 

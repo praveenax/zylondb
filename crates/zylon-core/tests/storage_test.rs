@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use zylon_core::{StorageEngine, WriteBatch};
+use zylon_core::{StorageEngine, SyncPolicy, WriteBatch};
 
 #[test]
 fn persists_updates_and_deletes() {
@@ -333,6 +333,104 @@ fn reports_stats_and_compacts_dead_records() {
     let empty_compaction = reopened.compact().unwrap();
     assert_eq!(empty_compaction.records_kept, 0);
     assert_eq!(empty_compaction.bytes_after, 12);
+}
+
+#[test]
+fn supports_configurable_sync_policies_and_explicit_sync() {
+    let path = TempLog::new("sync-policy");
+
+    {
+        let mut db =
+            StorageEngine::open_with_sync_policy(path.path(), SyncPolicy::Never).unwrap();
+        assert_eq!(db.sync_policy(), SyncPolicy::Never);
+
+        db.put("k1", "v1").unwrap();
+        db.sync().unwrap();
+
+        db.set_sync_policy(SyncPolicy::Batch);
+        assert_eq!(db.sync_policy(), SyncPolicy::Batch);
+        db.put("k2", "v2").unwrap();
+
+        let mut batch = WriteBatch::new();
+        batch.put("k3", "v3");
+        batch.delete("k1");
+        db.apply_batch(batch).unwrap();
+
+        db.set_sync_policy(SyncPolicy::Periodic(std::time::Duration::from_millis(5)));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        db.put("k4", "v4").unwrap();
+        db.sync().unwrap();
+    }
+
+    let mut reopened = StorageEngine::open(path.path()).unwrap();
+    assert_eq!(reopened.sync_policy(), SyncPolicy::Always);
+    assert_eq!(reopened.get("k1").unwrap(), None);
+    assert_eq!(reopened.get("k2").unwrap(), Some("v2".to_string()));
+    assert_eq!(reopened.get("k3").unwrap(), Some("v3".to_string()));
+    assert_eq!(reopened.get("k4").unwrap(), Some("v4".to_string()));
+}
+
+#[test]
+fn expires_ttl_records_automatically_and_compacts_them() {
+    let path = TempLog::new("ttl-expiration");
+
+    {
+        let mut db = StorageEngine::open(path.path()).unwrap();
+        db.put("perm", "forever").unwrap();
+        db.put_with_ttl(
+            "short",
+            "ephemeral",
+            std::time::Duration::from_millis(40),
+        )
+        .unwrap();
+        db.put_with_ttl("long", "still-here", std::time::Duration::from_secs(60))
+            .unwrap();
+
+        let mut batch = WriteBatch::new();
+        batch.put_with_ttl(
+            "batch-short",
+            "temp",
+            std::time::Duration::from_millis(40),
+        );
+        db.apply_batch(batch).unwrap();
+
+        assert_eq!(db.get("short").unwrap(), Some("ephemeral".to_string()));
+        assert!(db.ttl("short").is_some());
+        assert!(db.ttl("perm").is_none());
+        assert_eq!(db.len(), 4);
+
+        std::thread::sleep(std::time::Duration::from_millis(70));
+
+        assert!(!db.contains_key("short"));
+        assert!(!db.contains_key("batch-short"));
+        assert!(db.ttl("short").is_none());
+        assert_eq!(db.len(), 2);
+        assert_eq!(
+            db.keys(),
+            vec!["long".to_string(), "perm".to_string()]
+        );
+        assert_eq!(
+            db.scan_prefix("batch-").unwrap(),
+            Vec::<(String, String)>::new()
+        );
+        assert_eq!(db.get("short").unwrap(), None);
+        assert_eq!(db.purge_expired(), 0);
+
+        // Put another short-lived record and purge it explicitly.
+        db.put_with_ttl("instant", "gone", std::time::Duration::ZERO)
+            .unwrap();
+        assert_eq!(db.purge_expired(), 1);
+
+        let compaction = db.compact().unwrap();
+        assert_eq!(compaction.records_kept, 2);
+    }
+
+    let mut reopened = StorageEngine::open(path.path()).unwrap();
+    assert_eq!(reopened.get("perm").unwrap(), Some("forever".to_string()));
+    assert_eq!(reopened.get("long").unwrap(), Some("still-here".to_string()));
+    assert!(reopened.ttl("long").is_some());
+    assert_eq!(reopened.get("short").unwrap(), None);
+    assert_eq!(reopened.get("batch-short").unwrap(), None);
 }
 
 struct TempLog(PathBuf);

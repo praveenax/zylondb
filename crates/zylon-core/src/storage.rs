@@ -3,6 +3,7 @@ use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const MAX_RECORD_SIZE: usize = 16 * 1024 * 1024;
@@ -12,11 +13,26 @@ const FILE_HEADER_SIZE: u64 = 12;
 const RECORD_HEADER_SIZE: u64 = 8;
 const OP_PUT: u8 = 1;
 const OP_DELETE: u8 = 2;
+const OP_PUT_TTL: u8 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SyncPolicy {
+    /// Sync to disk after every write operation.
+    #[default]
+    Always,
+    /// Sync to disk on `apply_batch` and explicit `sync()` calls, skipping fsync on single `put`/`delete`.
+    Batch,
+    /// Sync to disk when at least the given duration has elapsed since the last sync.
+    Periodic(Duration),
+    /// Never sync automatically on writes; rely on explicit `sync()` calls.
+    Never,
+}
 
 #[derive(Debug, Clone, Copy)]
 struct IndexEntry {
     offset: u64,
     record_size: u64,
+    expires_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,8 +52,14 @@ pub struct CompactionStats {
 
 #[derive(Debug, Clone)]
 enum BatchOp {
-    Put { key: String, value: String },
-    Delete { key: String },
+    Put {
+        key: String,
+        value: String,
+        ttl: Option<Duration>,
+    },
+    Delete {
+        key: String,
+    },
 }
 
 #[derive(Debug, Default, Clone)]
@@ -54,6 +76,20 @@ impl WriteBatch {
         self.ops.push(BatchOp::Put {
             key: key.into(),
             value: value.into(),
+            ttl: None,
+        });
+    }
+
+    pub fn put_with_ttl(
+        &mut self,
+        key: impl Into<String>,
+        value: impl Into<String>,
+        ttl: Duration,
+    ) {
+        self.ops.push(BatchOp::Put {
+            key: key.into(),
+            value: value.into(),
+            ttl: Some(ttl),
         });
     }
 
@@ -78,6 +114,9 @@ pub struct StorageEngine {
     path: PathBuf,
     file: Option<File>,
     index: HashMap<Vec<u8>, IndexEntry>,
+    sync_policy: SyncPolicy,
+    last_sync: Instant,
+    dirty: bool,
 }
 
 impl StorageEngine {
@@ -92,6 +131,14 @@ impl StorageEngine {
     /// and synced. A damaged record with bytes after it is left unchanged and
     /// returned as an error, so recovery does not discard later records.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::open_with_sync_policy(path, SyncPolicy::default())
+    }
+
+    /// Open a database log with a specific [`SyncPolicy`].
+    pub fn open_with_sync_policy(
+        path: impl AsRef<Path>,
+        sync_policy: SyncPolicy,
+    ) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         let mut file = OpenOptions::new()
             .read(true)
@@ -107,7 +154,42 @@ impl StorageEngine {
             path,
             file: Some(file),
             index,
+            sync_policy,
+            last_sync: Instant::now(),
+            dirty: false,
         })
+    }
+
+    pub fn sync_policy(&self) -> SyncPolicy {
+        self.sync_policy
+    }
+
+    pub fn set_sync_policy(&mut self, sync_policy: SyncPolicy) {
+        self.sync_policy = sync_policy;
+    }
+
+    /// Flush any pending writes to disk and reset the dirty state.
+    pub fn sync(&mut self) -> io::Result<()> {
+        if self.dirty {
+            self.file_mut().sync_all()?;
+            self.dirty = false;
+            self.last_sync = Instant::now();
+        }
+        Ok(())
+    }
+
+    fn maybe_sync(&mut self, is_batch: bool) -> io::Result<()> {
+        self.dirty = true;
+        let should_sync = match self.sync_policy {
+            SyncPolicy::Always => true,
+            SyncPolicy::Batch => is_batch,
+            SyncPolicy::Periodic(interval) => self.last_sync.elapsed() >= interval,
+            SyncPolicy::Never => false,
+        };
+        if should_sync {
+            self.sync()?;
+        }
+        Ok(())
     }
 
     fn file(&self) -> &File {
@@ -118,23 +200,44 @@ impl StorageEngine {
         self.file.as_mut().expect("storage file handle is open")
     }
 
-    fn append(&mut self, operation: u8, key: &[u8], value: &[u8]) -> io::Result<IndexEntry> {
-        let record = encode_record(operation, key, value)?;
+    fn append(
+        &mut self,
+        operation: u8,
+        key: &[u8],
+        value: &[u8],
+        expires_at_ms: Option<u64>,
+    ) -> io::Result<IndexEntry> {
+        let record = encode_record(operation, key, value, expires_at_ms)?;
         let record_size = record.len() as u64;
-        let file = self.file_mut();
-        let offset = file.seek(SeekFrom::End(0))?;
-
-        file.write_all(&record)?;
-        file.sync_all()?;
+        let offset = {
+            let file = self.file_mut();
+            let offset = file.seek(SeekFrom::End(0))?;
+            file.write_all(&record)?;
+            offset
+        };
+        self.maybe_sync(false)?;
 
         Ok(IndexEntry {
             offset,
             record_size,
+            expires_at_ms,
         })
     }
 
     pub fn put(&mut self, key: &str, value: &str) -> io::Result<()> {
-        let entry = self.append(OP_PUT, key.as_bytes(), value.as_bytes())?;
+        let entry = self.append(OP_PUT, key.as_bytes(), value.as_bytes(), None)?;
+        self.index.insert(key.as_bytes().to_vec(), entry);
+        Ok(())
+    }
+
+    pub fn put_with_ttl(&mut self, key: &str, value: &str, ttl: Duration) -> io::Result<()> {
+        let expires_at_ms = compute_expires_at_ms(ttl)?;
+        let entry = self.append(
+            OP_PUT_TTL,
+            key.as_bytes(),
+            value.as_bytes(),
+            Some(expires_at_ms),
+        )?;
         self.index.insert(key.as_bytes().to_vec(), entry);
         Ok(())
     }
@@ -144,46 +247,80 @@ impl StorageEngine {
             return Ok(None);
         };
 
+        if is_expired(entry.expires_at_ms, now_ms()) {
+            self.index.remove(key.as_bytes());
+            return Ok(None);
+        }
+
         let value = read_record_value(self.file_mut(), entry.offset, key.as_bytes())?;
         Ok(Some(value))
     }
 
     pub fn delete(&mut self, key: &str) -> io::Result<()> {
-        self.append(OP_DELETE, key.as_bytes(), &[])?;
+        self.append(OP_DELETE, key.as_bytes(), &[], None)?;
         self.index.remove(key.as_bytes());
         Ok(())
     }
 
     pub fn contains_key(&self, key: &str) -> bool {
-        self.index.contains_key(key.as_bytes())
+        let now = now_ms();
+        self.index
+            .get(key.as_bytes())
+            .is_some_and(|entry| !is_expired(entry.expires_at_ms, now))
+    }
+
+    pub fn ttl(&self, key: &str) -> Option<Duration> {
+        let now = now_ms();
+        let entry = self.index.get(key.as_bytes())?;
+        let expires_at = entry.expires_at_ms?;
+        if now >= expires_at {
+            None
+        } else {
+            Some(Duration::from_millis(expires_at - now))
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.index.len()
+        let now = now_ms();
+        self.index
+            .values()
+            .filter(|entry| !is_expired(entry.expires_at_ms, now))
+            .count()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.index.is_empty()
+        self.len() == 0
     }
 
     pub fn keys(&self) -> Vec<String> {
+        let now = now_ms();
         let mut keys: Vec<String> = self
             .index
-            .keys()
-            .filter_map(|k| String::from_utf8(k.clone()).ok())
+            .iter()
+            .filter(|(_, entry)| !is_expired(entry.expires_at_ms, now))
+            .filter_map(|(k, _)| String::from_utf8(k.clone()).ok())
             .collect();
         keys.sort();
         keys
     }
 
     pub fn scan_prefix(&mut self, prefix: &str) -> io::Result<Vec<(String, String)>> {
+        let now = now_ms();
         let prefix_bytes = prefix.as_bytes();
-        let mut matches: Vec<(Vec<u8>, u64)> = self
-            .index
-            .iter()
-            .filter(|(k, _)| k.starts_with(prefix_bytes))
-            .map(|(k, entry)| (k.clone(), entry.offset))
-            .collect();
+        let mut expired_keys = Vec::new();
+        let mut matches: Vec<(Vec<u8>, u64)> = Vec::new();
+
+        for (k, entry) in &self.index {
+            if is_expired(entry.expires_at_ms, now) {
+                expired_keys.push(k.clone());
+            } else if k.starts_with(prefix_bytes) {
+                matches.push((k.clone(), entry.offset));
+            }
+        }
+        for k in expired_keys {
+            self.index.remove(&k);
+        }
+
         matches.sort_by(|a, b| a.0.cmp(&b.0));
 
         let mut results = Vec::with_capacity(matches.len());
@@ -197,17 +334,36 @@ impl StorageEngine {
     }
 
     pub fn stats(&self) -> io::Result<StorageStats> {
+        let now = now_ms();
         let file_size = self.file().metadata()?.len();
-        let live_payload_bytes: u64 = self.index.values().map(|e| e.record_size).sum();
+        let mut live_keys = 0usize;
+        let mut live_payload_bytes = 0u64;
+
+        for entry in self.index.values() {
+            if !is_expired(entry.expires_at_ms, now) {
+                live_keys += 1;
+                live_payload_bytes = live_payload_bytes.saturating_add(entry.record_size);
+            }
+        }
+
         let live_bytes = FILE_HEADER_SIZE.saturating_add(live_payload_bytes);
         let reclaimable_bytes = file_size.saturating_sub(live_bytes);
 
         Ok(StorageStats {
-            live_keys: self.index.len(),
+            live_keys,
             file_size,
             live_bytes,
             reclaimable_bytes,
         })
+    }
+
+    /// Remove expired keys from the in-memory index and return how many were purged.
+    pub fn purge_expired(&mut self) -> usize {
+        let now = now_ms();
+        let before = self.index.len();
+        self.index
+            .retain(|_, entry| !is_expired(entry.expires_at_ms, now));
+        before - self.index.len()
     }
 
     pub fn apply_batch(&mut self, batch: WriteBatch) -> io::Result<()> {
@@ -218,16 +374,27 @@ impl StorageEngine {
         let mut encoded_ops = Vec::with_capacity(batch.ops.len());
         let mut total_bytes = 0usize;
         for op in &batch.ops {
-            let record = match op {
-                BatchOp::Put { key, value } => {
-                    encode_record(OP_PUT, key.as_bytes(), value.as_bytes())?
+            let (record, expires_at_ms) = match op {
+                BatchOp::Put { key, value, ttl } => {
+                    let expires_at_ms = ttl.map(compute_expires_at_ms).transpose()?;
+                    let operation = if expires_at_ms.is_some() {
+                        OP_PUT_TTL
+                    } else {
+                        OP_PUT
+                    };
+                    (
+                        encode_record(operation, key.as_bytes(), value.as_bytes(), expires_at_ms)?,
+                        expires_at_ms,
+                    )
                 }
-                BatchOp::Delete { key } => encode_record(OP_DELETE, key.as_bytes(), &[])?,
+                BatchOp::Delete { key } => {
+                    (encode_record(OP_DELETE, key.as_bytes(), &[], None)?, None)
+                }
             };
             total_bytes = total_bytes
                 .checked_add(record.len())
                 .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "Batch too large"))?;
-            encoded_ops.push((op, record));
+            encoded_ops.push((op, record, expires_at_ms));
         }
 
         let mut buffer = Vec::with_capacity(total_bytes);
@@ -235,18 +402,20 @@ impl StorageEngine {
         let mut current_offset = base_offset;
         let mut staged_entries = Vec::with_capacity(encoded_ops.len());
 
-        for (op, record) in encoded_ops {
+        for (op, record, expires_at_ms) in encoded_ops {
             let record_size = record.len() as u64;
             buffer.extend_from_slice(&record);
-            staged_entries.push((op, current_offset, record_size));
+            staged_entries.push((op, current_offset, record_size, expires_at_ms));
             current_offset += record_size;
         }
 
-        let file = self.file_mut();
-        file.write_all(&buffer)?;
-        file.sync_all()?;
+        {
+            let file = self.file_mut();
+            file.write_all(&buffer)?;
+        }
+        self.maybe_sync(true)?;
 
-        for (op, offset, record_size) in staged_entries {
+        for (op, offset, record_size, expires_at_ms) in staged_entries {
             match op {
                 BatchOp::Put { key, .. } => {
                     self.index.insert(
@@ -254,6 +423,7 @@ impl StorageEngine {
                         IndexEntry {
                             offset,
                             record_size,
+                            expires_at_ms,
                         },
                     );
                 }
@@ -272,12 +442,14 @@ impl StorageEngine {
         let bytes_before = self.file().metadata()?.len();
         let temp_path = compaction_temp_path(&self.path);
 
-        let mut entries: Vec<(Vec<u8>, u64)> = self
+        let now = now_ms();
+        let mut entries: Vec<(Vec<u8>, u64, Option<u64>)> = self
             .index
             .iter()
-            .map(|(k, e)| (k.clone(), e.offset))
+            .filter(|(_, e)| !is_expired(e.expires_at_ms, now))
+            .map(|(k, e)| (k.clone(), e.offset, e.expires_at_ms))
             .collect();
-        entries.sort_by_key(|(_, offset)| *offset);
+        entries.sort_by_key(|(_, offset, _)| *offset);
 
         let mut temp_file = OpenOptions::new()
             .read(true)
@@ -293,9 +465,15 @@ impl StorageEngine {
             let mut new_index = HashMap::with_capacity(entries.len());
             let mut new_offset = FILE_HEADER_SIZE;
 
-            for (key_bytes, old_offset) in entries {
+            for (key_bytes, old_offset, expires_at_ms) in entries {
                 let value = read_record_value(self.file_mut(), old_offset, &key_bytes)?;
-                let record = encode_record(OP_PUT, &key_bytes, value.as_bytes())?;
+                let operation = if expires_at_ms.is_some() {
+                    OP_PUT_TTL
+                } else {
+                    OP_PUT
+                };
+                let record =
+                    encode_record(operation, &key_bytes, value.as_bytes(), expires_at_ms)?;
                 let record_size = record.len() as u64;
                 temp_file.write_all(&record)?;
                 new_index.insert(
@@ -303,6 +481,7 @@ impl StorageEngine {
                     IndexEntry {
                         offset: new_offset,
                         record_size,
+                        expires_at_ms,
                     },
                 );
                 new_offset += record_size;
@@ -340,6 +519,8 @@ impl StorageEngine {
         lock_exclusive(&new_file)?;
         self.file = Some(new_file);
         self.index = new_index;
+        self.dirty = false;
+        self.last_sync = Instant::now();
 
         Ok(CompactionStats {
             records_kept: self.index.len(),
@@ -349,13 +530,38 @@ impl StorageEngine {
     }
 }
 
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64
+}
+
+fn compute_expires_at_ms(ttl: Duration) -> io::Result<u64> {
+    let ttl_ms = u64::try_from(ttl.as_millis())
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "TTL duration overflow"))?;
+    now_ms()
+        .checked_add(ttl_ms)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "TTL timestamp overflow"))
+}
+
+fn is_expired(expires_at_ms: Option<u64>, now: u64) -> bool {
+    matches!(expires_at_ms, Some(exp) if now >= exp)
+}
+
 fn compaction_temp_path(path: &Path) -> PathBuf {
     let mut os_str = path.as_os_str().to_os_string();
     os_str.push(".compact");
     PathBuf::from(os_str)
 }
 
-fn encode_record(operation: u8, key: &[u8], value: &[u8]) -> io::Result<Vec<u8>> {
+fn encode_record(
+    operation: u8,
+    key: &[u8],
+    value: &[u8],
+    expires_at_ms: Option<u64>,
+) -> io::Result<Vec<u8>> {
     if key.is_empty() || key.len() > u32::MAX as usize || value.len() > u32::MAX as usize {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
@@ -363,7 +569,8 @@ fn encode_record(operation: u8, key: &[u8], value: &[u8]) -> io::Result<Vec<u8>>
         ));
     }
 
-    let size = 9usize
+    let meta_len = if expires_at_ms.is_some() { 17usize } else { 9usize };
+    let size = meta_len
         .checked_add(key.len())
         .and_then(|n| n.checked_add(value.len()))
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "Record too large"))?;
@@ -381,6 +588,9 @@ fn encode_record(operation: u8, key: &[u8], value: &[u8]) -> io::Result<Vec<u8>>
     record.push(operation);
     record.extend_from_slice(&(key.len() as u32).to_le_bytes());
     record.extend_from_slice(&(value.len() as u32).to_le_bytes());
+    if let Some(exp) = expires_at_ms {
+        record.extend_from_slice(&exp.to_le_bytes());
+    }
     record.extend_from_slice(key);
     record.extend_from_slice(value);
 
@@ -415,18 +625,30 @@ fn read_record_value(file: &mut File, offset: u64, expected_key: &[u8]) -> io::R
         ));
     }
 
-    if payload[0] != OP_PUT {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            "Index points to non-value record",
-        ));
-    }
+    let meta_len = match payload[0] {
+        OP_PUT => 9usize,
+        OP_PUT_TTL => {
+            if payload.len() < 17 {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "Invalid TTL record layout",
+                ));
+            }
+            17usize
+        }
+        _ => {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "Index points to non-value record",
+            ));
+        }
+    };
 
     let key_len = u32::from_le_bytes(payload[1..5].try_into().unwrap()) as usize;
     let value_len = u32::from_le_bytes(payload[5..9].try_into().unwrap()) as usize;
 
-    if key_len.checked_add(value_len) != Some(size - 9)
-        || payload.get(9..9 + key_len) != Some(expected_key)
+    if key_len.checked_add(value_len) != Some(size - meta_len)
+        || payload.get(meta_len..meta_len + key_len) != Some(expected_key)
     {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
@@ -434,7 +656,7 @@ fn read_record_value(file: &mut File, offset: u64, expected_key: &[u8]) -> io::R
         ));
     }
 
-    String::from_utf8(payload[9 + key_len..].to_vec())
+    String::from_utf8(payload[meta_len + key_len..].to_vec())
         .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
 }
 
@@ -588,22 +810,40 @@ fn apply_record(
     let key_len = u32::from_le_bytes(payload[1..5].try_into().unwrap()) as usize;
     let value_len = u32::from_le_bytes(payload[5..9].try_into().unwrap()) as usize;
 
-    if key_len == 0 || key_len.checked_add(value_len) != Some(payload.len() - 9) {
+    let (meta_len, expires_at_ms) = match operation {
+        OP_PUT | OP_DELETE => (9usize, None),
+        OP_PUT_TTL => {
+            if payload.len() < 17 {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "Invalid TTL record layout",
+                ));
+            }
+            let exp = u64::from_le_bytes(payload[9..17].try_into().unwrap());
+            (17usize, Some(exp))
+        }
+        _ => {
+            return Err(io::Error::new(ErrorKind::InvalidData, "Invalid operation"));
+        }
+    };
+
+    if key_len == 0 || key_len.checked_add(value_len) != Some(payload.len() - meta_len) {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             "Invalid record layout",
         ));
     }
 
-    let key = payload[9..9 + key_len].to_vec();
+    let key = payload[meta_len..meta_len + key_len].to_vec();
 
     match operation {
-        OP_PUT => {
+        OP_PUT | OP_PUT_TTL => {
             index.insert(
                 key,
                 IndexEntry {
                     offset,
                     record_size,
+                    expires_at_ms,
                 },
             );
         }
