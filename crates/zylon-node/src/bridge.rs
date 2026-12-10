@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     io::{self, ErrorKind},
+    time::Duration,
 };
 
 use zylon_core::{SegmentedConfig, SyncPolicy};
@@ -130,8 +131,10 @@ impl NativeEngine {
 
         match op {
             "insert" => self.op_insert(&payload),
+            "insertWithTtl" => self.op_insert_with_ttl(&payload),
             "upsert" => self.op_upsert(&payload),
             "get" => self.op_get(&payload),
+            "ttl" => self.op_ttl(&payload),
             "delete" => self.op_delete(&payload),
             "count" => self.op_count(&payload),
             "createIndex" => self.op_create_index(&payload),
@@ -153,6 +156,33 @@ impl NativeEngine {
         let db = self.db.as_mut().ok_or_else(|| BridgeError::new("CLOSED", "Database is closed"))?;
         let mut col = db.collection(col_name).map_err(|e| BridgeError::from_io(&e))?;
         let saved = col.insert(doc).map_err(|e| BridgeError::from_io(&e))?;
+
+        if let Some(idx_mgr) = self.indexes.get_mut(col_name) {
+            if let Err(err) = idx_mgr.on_insert(&saved) {
+                if let Some(id) = saved.id() {
+                    let _ = col.delete(id);
+                }
+                return Err(BridgeError::from_index(&err));
+            }
+        }
+        Ok(saved.to_json())
+    }
+
+    fn op_insert_with_ttl(&mut self, payload: &Value) -> Result<String, BridgeError> {
+        let col_name = req_str(payload, "collection")?;
+        let doc = req_doc(payload, "doc")?;
+        let ttl_ms = payload
+            .as_object()
+            .and_then(|m| m.get("ttlMs"))
+            .and_then(Value::as_i64)
+            .filter(|&v| v >= 0)
+            .ok_or_else(|| BridgeError::new("INVALID_INPUT", "Missing non-negative 'ttlMs'"))?;
+
+        let db = self.db.as_mut().ok_or_else(|| BridgeError::new("CLOSED", "Database is closed"))?;
+        let mut col = db.collection(col_name).map_err(|e| BridgeError::from_io(&e))?;
+        let saved = col
+            .insert_with_ttl(doc, Duration::from_millis(ttl_ms as u64))
+            .map_err(|e| BridgeError::from_io(&e))?;
 
         if let Some(idx_mgr) = self.indexes.get_mut(col_name) {
             if let Err(err) = idx_mgr.on_insert(&saved) {
@@ -196,6 +226,17 @@ impl NativeEngine {
         let col = db.collection(col_name).map_err(|e| BridgeError::from_io(&e))?;
         match col.get(id).map_err(|e| BridgeError::from_io(&e))? {
             Some(doc) => Ok(doc.to_json()),
+            None => Ok("null".to_string()),
+        }
+    }
+
+    fn op_ttl(&mut self, payload: &Value) -> Result<String, BridgeError> {
+        let col_name = req_str(payload, "collection")?;
+        let id = req_str(payload, "id")?;
+        let db = self.db_mut()?;
+        let col = db.collection(col_name).map_err(|e| BridgeError::from_io(&e))?;
+        match col.ttl(id).map_err(|e| BridgeError::from_io(&e))? {
+            Some(dur) => Ok(dur.as_millis().to_string()),
             None => Ok("null".to_string()),
         }
     }

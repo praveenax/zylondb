@@ -50,6 +50,14 @@ export class Collection<T extends DocumentRecord = DocumentRecord> {
     });
   }
 
+  async insertWithTtl(doc: T, ttlMs: number): Promise<T & { _id: string }> {
+    return nativeDispatch<T & { _id: string }>(this.handle, "insertWithTtl", {
+      collection: this.name,
+      doc,
+      ttlMs,
+    });
+  }
+
   async upsert(doc: T): Promise<T & { _id: string }> {
     return nativeDispatch<T & { _id: string }>(this.handle, "upsert", {
       collection: this.name,
@@ -59,6 +67,13 @@ export class Collection<T extends DocumentRecord = DocumentRecord> {
 
   async get(id: string): Promise<(T & { _id: string }) | null> {
     return nativeDispatch<(T & { _id: string }) | null>(this.handle, "get", {
+      collection: this.name,
+      id,
+    });
+  }
+
+  async ttl(id: string): Promise<number | null> {
+    return nativeDispatch<number | null>(this.handle, "ttl", {
       collection: this.name,
       id,
     });

@@ -211,6 +211,11 @@ impl<'a> Collection<'a> {
             .is_ok_and(|key| self.engine.contains_key(&key))
     }
 
+    pub fn ttl(&self, id: &str) -> io::Result<Option<Duration>> {
+        let key = self.doc_key(id)?;
+        Ok(self.engine.ttl(&key))
+    }
+
     pub fn ids(&self) -> Vec<String> {
         let prefix = self.prefix();
         self.engine

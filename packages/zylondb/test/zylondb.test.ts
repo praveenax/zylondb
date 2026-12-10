@@ -89,6 +89,20 @@ test("ZylonDB TypeScript SDK end-to-end CRUD, query, index, and error mapping", 
     assert.equal(await users.delete(alice._id), true);
     assert.equal(await users.get(alice._id), null);
 
+    // TTL insert & inspection
+    const tempUser = await users.insertWithTtl(
+      {
+        name: "Temp",
+        age: 20,
+        city: "Pune",
+        email: "temp@example.com",
+      },
+      60_000
+    );
+    const remainingTtl = await users.ttl(tempUser._id);
+    assert.ok(remainingTtl !== null && remainingTtl > 0);
+    assert.equal(await users.delete(tempUser._id), true);
+
     await db.compact();
     await db.close();
 

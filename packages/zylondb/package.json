@@ -4,11 +4,24 @@
   "description": "A lightweight, high-performance embedded document database for Node.js, powered by Rust.",
   "type": "module",
   "main": "./src/index.ts",
-  "types": "./src/index.ts",
+  "types": "./dist/index.d.ts",
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "files": [
+    "dist",
+    "native",
+    "src"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
   },
   "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepublishOnly": "npm run build",
     "test": "node --test ./test/zylondb.test.ts"
   },
   "license": "MIT"

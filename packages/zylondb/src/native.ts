@@ -19,6 +19,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 
 function loadNativeAddon(): NativeAddon {
   const candidates = [
+    ...(process.env.ZYLON_NATIVE_PATH ? [resolve(process.env.ZYLON_NATIVE_PATH)] : []),
     resolve(here, "../native/zylon_node.node"),
     resolve(here, "../../../target/release/zylon_node.dll"),
     resolve(here, "../../../target/debug/zylon_node.dll"),
