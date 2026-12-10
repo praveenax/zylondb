@@ -3,12 +3,22 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 // In an external project with `npm install zylondb`, use:
-// import { ZylonDB } from "zylondb";
-import { ZylonDB } from "../../packages/zylondb/src/index.ts";
+// import { ZylonDB, ZylonError } from "zylondb";
+import { ZylonDB, ZylonError } from "../../packages/zylondb/src/index.ts";
+
+interface User {
+  _id?: string;
+  name: string;
+  age: number;
+  city: string;
+  email: string;
+  tags: string[];
+}
 
 interface Task {
   _id?: string;
   title: string;
+  assigneeId: string;
   priority: number;
   done: boolean;
 }
@@ -49,10 +59,12 @@ function printHelp(): void {
       "",
       "Usage:",
       "  node examples/cli-sample/index.ts demo [--db <dir>]",
+      "  node examples/cli-sample/index.ts collections [--db <dir>]",
       "  node examples/cli-sample/index.ts add <collection> <json> [--db <dir>]",
       "  node examples/cli-sample/index.ts list <collection> [field=value] [--db <dir>]",
       "  node examples/cli-sample/index.ts get <collection> <id> [--db <dir>]",
       "  node examples/cli-sample/index.ts remove <collection> <id> [--db <dir>]",
+      "  node examples/cli-sample/index.ts compact [--db <dir>]",
       "  node examples/cli-sample/index.ts stats [--db <dir>]",
     ].join("\n")
   );
@@ -75,7 +87,7 @@ async function runDemo(dbOverride?: string): Promise<void> {
   const configured = resolveDbDir(dbOverride);
   const isTemp = !configured;
   const dbDir = configured ?? mkdtempSync(join(tmpdir(), "zylondb-sample-"));
-  console.log(`Opening ZylonDB at: ${dbDir}`);
+  console.log(`Opening ZylonDB at: ${dbDir}\n`);
 
   const db = await ZylonDB.open(dbDir, {
     syncPolicy: "always",
@@ -84,46 +96,164 @@ async function runDemo(dbOverride?: string): Promise<void> {
   });
 
   try {
+    // 1. Multiple collections + secondary & unique indexes
+    const users = db.collection<User>("users");
     const tasks = db.collection<Task>("tasks");
+    const sessions = db.collection<{ _id?: string; userId: string; token: string }>(
+      "sessions"
+    );
+
+    await users.createIndex({
+      name: "idx_email",
+      fields: ["email"],
+      kind: "hash",
+      unique: true,
+    });
+    await users.createIndex({
+      name: "idx_age",
+      fields: ["age"],
+      kind: "btree",
+    });
     await tasks.createIndex({
       name: "idx_priority",
       fields: ["priority"],
       kind: "btree",
     });
 
-    const t1 = await tasks.insert({
+    // 2. Insert documents into 'users' (use upsert here so re-running demo on the same dir is idempotent)
+    const alice = await users.upsert({
+      _id: "u-alice",
+      name: "Alice",
+      age: 28,
+      city: "Chennai",
+      email: "alice@example.com",
+      tags: ["rust", "db"],
+    });
+    await users.upsert({
+      _id: "u-bob",
+      name: "Bob",
+      age: 22,
+      city: "Bengaluru",
+      email: "bob@example.com",
+      tags: ["typescript", "node"],
+    });
+    await users.upsert({
+      _id: "u-charlie",
+      name: "Charlie",
+      age: 35,
+      city: "Chennai",
+      email: "charlie@example.com",
+      tags: ["rust", "cli"],
+    });
+    await users.upsert({
+      _id: "u-diana",
+      name: "Diana",
+      age: 31,
+      city: "Mumbai",
+      email: "diana@example.com",
+      tags: ["go", "systems"],
+    });
+
+    // Demonstrate unique constraint enforcement
+    try {
+      await users.insert({
+        name: "Duplicate",
+        age: 40,
+        city: "Delhi",
+        email: "alice@example.com",
+        tags: [],
+      });
+    } catch (err) {
+      if (err instanceof ZylonError) {
+        console.log(`Caught expected unique error: [${err.code}] ${err.message}`);
+      }
+    }
+
+    // 3. Insert documents into 'tasks'
+    await tasks.upsert({
+      _id: "t-1",
       title: "Initialize ZylonDB",
+      assigneeId: alice._id,
       priority: 1,
       done: true,
     });
-    await tasks.insert({
+    await tasks.upsert({
+      _id: "t-2",
       title: "Build Node.js CLI",
+      assigneeId: alice._id,
       priority: 3,
       done: false,
     });
-    await tasks.insert({
+    await tasks.upsert({
+      _id: "t-3",
       title: "Run benchmarks",
+      assigneeId: "u-bob",
       priority: 2,
       done: false,
     });
 
-    console.log("Inserted 3 sample tasks.");
+    // 4. TTL document in 'sessions'
+    const session = await sessions.upsert({
+      _id: "sess-1",
+      userId: alice._id,
+      token: "tok_demo_123",
+    });
+    const tempSession = await sessions.insertWithTtl(
+      { userId: "u-bob", token: "tok_ephemeral" },
+      60_000
+    );
+    console.log(
+      `Session TTL remaining: ${await sessions.ttl(tempSession._id)} ms`
+    );
+    await sessions.delete(tempSession._id);
 
-    const openTasks = await tasks
-      .where("done")
-      .eq(false)
-      .where("priority")
-      .gte(2)
-      .sort("priority", "desc")
-      .limit(10)
+    // 5. Querying examples
+    console.log("\n--- Query 1: Range + Sort + Limit (age >= 25, desc) ---");
+    const olderUsers = await users
+      .where("age")
+      .gte(25)
+      .sort("age", "desc")
+      .limit(2)
       .get();
-    console.log("High-priority open tasks:", openTasks);
+    console.log(olderUsers.map((u) => `${u.name} (${u.age})`));
 
-    const fetched = await tasks.get(t1._id);
-    console.log("Fetched by _id:", fetched);
+    console.log("\n--- Query 2: OR + Projection (Chennai or Bengaluru, name & city only) ---");
+    const southUsers = await users
+      .where("city")
+      .eq("Chennai")
+      .orWhere("city")
+      .eq("Bengaluru")
+      .select(["name", "city"])
+      .sort("name", "asc")
+      .get();
+    console.log(southUsers);
 
-    const stats = await db.stats();
-    console.log("Database stats:", stats);
+    console.log("\n--- Query 3: Array contains + IN + first() ---");
+    const rustUser = await users
+      .where("tags")
+      .contains("rust")
+      .where("city")
+      .in(["Chennai", "Mumbai"])
+      .sort("age", "asc")
+      .first();
+    console.log("Youngest matching Rust user:", rustUser?.name);
+
+    console.log("\n--- Query 4: Offset pagination on tasks ---");
+    const page2Tasks = await tasks
+      .query()
+      .sort("priority", "desc")
+      .offset(1)
+      .limit(2)
+      .get();
+    console.log(page2Tasks.map((t) => `${t.title} (p${t.priority})`));
+
+    // 6. Collections & Database Stats
+    console.log("\n--- Collections & Stats ---");
+    console.log("Collections:", await db.collections());
+    console.log("Users count:", await users.count());
+    console.log("Tasks count:", await tasks.count());
+    console.log("Sessions count:", await sessions.count(), "(active:", session._id + ")");
+    console.log("Database stats:", await db.stats());
   } finally {
     await db.close();
     if (isTemp) {
@@ -157,6 +287,10 @@ async function main(): Promise<void> {
   const db = await ZylonDB.open(dbDir);
   try {
     switch (command) {
+      case "collections": {
+        console.log(JSON.stringify(await db.collections(), null, 2));
+        break;
+      }
       case "stats": {
         console.log(
           JSON.stringify(
@@ -169,6 +303,10 @@ async function main(): Promise<void> {
             2
           )
         );
+        break;
+      }
+      case "compact": {
+        console.log(JSON.stringify(await db.compact(), null, 2));
         break;
       }
       case "add": {
