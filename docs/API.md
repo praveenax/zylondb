@@ -93,10 +93,20 @@ node packages\zylondb-cli\src\cli.ts repl <dbDir>
 ```
 
 ### MCP Server (`packages/zylondb-mcp`)
-Stdio JSON-RPC 2.0 server (`node packages\zylondb-mcp\src\server.ts`) exposing:
+Long-lived Streamable HTTP JSON-RPC 2.0 service that opens the configured database once, serializes operations through a per-database queue, and enforces `_version` optimistic concurrency checks:
+```powershell
+node packages\zylondb-mcp\src\server.ts --db <dbDir> --host 127.0.0.1 --port 3100 --token <secret>
+```
+For stdio-only agents, connect via the stdio-to-service proxy:
+```powershell
+node packages\zylondb-mcp\src\proxy.ts --url http://127.0.0.1:3100/mcp --token <secret>
+```
+Exposed tools:
 - `zylon_stats`
 - `zylon_get`
-- `zylon_insert`
+- `zylon_insert` (initializes `_version: 1`)
+- `zylon_update` (requires `expectedVersion`; rejects stale updates with `CONFLICT`)
+- `zylon_delete` (supports optional `expectedVersion` guard)
 - `zylon_query`
 - `zylon_compact`
 

@@ -1,218 +1,155 @@
 import { createInterface } from "node:readline";
-import { stdin, stdout } from "node:process";
+import { stdin, stdout, stderr } from "node:process";
 import { fileURLToPath } from "node:url";
-import { ZylonDB } from "../../zylondb/src/index.ts";
+import { startHttpMcpServer, isLoopbackHost } from "./http.ts";
+import { startStdioProxy } from "./proxy.ts";
+import { OperationQueue } from "./queue.ts";
+import {
+  McpServiceError,
+  TOOLS,
+  ZylonMcpService,
+  type JsonRpcRequest,
+  type JsonRpcResponse,
+} from "./service.ts";
 
-export interface JsonRpcRequest {
-  jsonrpc: "2.0";
-  id?: string | number | null;
-  method: string;
-  params?: Record<string, unknown>;
+export {
+  OperationQueue,
+  ZylonMcpService,
+  McpServiceError,
+  TOOLS,
+  startHttpMcpServer,
+  startStdioProxy,
+  isLoopbackHost,
+};
+export type { JsonRpcRequest, JsonRpcResponse };
+
+interface CliOptions {
+  mode: "http" | "stdio" | "proxy";
+  dbPath?: string;
+  host: string;
+  port: number;
+  path: string;
+  token?: string;
+  proxyUrl?: string;
 }
 
-export interface JsonRpcResponse {
-  jsonrpc: "2.0";
-  id: string | number | null;
-  result?: unknown;
-  error?: { code: number; message: string };
-}
+function parseCliArgs(argv: string[]): CliOptions {
+  let mode: "http" | "stdio" | "proxy" = "http";
+  let dbPath = process.env.ZYLON_DB_PATH;
+  let host = process.env.ZYLON_MCP_HOST ?? "127.0.0.1";
+  let port = Number(process.env.ZYLON_MCP_PORT ?? "3100");
+  let path = process.env.ZYLON_MCP_PATH ?? "/mcp";
+  let token = process.env.ZYLON_MCP_TOKEN;
+  let proxyUrl = process.env.ZYLON_MCP_URL;
 
-const TOOLS = [
-  {
-    name: "zylon_stats",
-    description: "Inspect ZylonDB storage statistics and collection names.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        dbPath: { type: "string", description: "Path to the ZylonDB directory" },
-      },
-      required: ["dbPath"],
-    },
-  },
-  {
-    name: "zylon_get",
-    description: "Fetch a single document by collection and _id.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        dbPath: { type: "string" },
-        collection: { type: "string" },
-        id: { type: "string" },
-      },
-      required: ["dbPath", "collection", "id"],
-    },
-  },
-  {
-    name: "zylon_insert",
-    description: "Insert a JSON document into a ZylonDB collection.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        dbPath: { type: "string" },
-        collection: { type: "string" },
-        document: { type: "object" },
-      },
-      required: ["dbPath", "collection", "document"],
-    },
-  },
-  {
-    name: "zylon_query",
-    description: "Query documents in a collection with optional equality filter, sort, and limit.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        dbPath: { type: "string" },
-        collection: { type: "string" },
-        where: { type: "object" },
-        sortField: { type: "string" },
-        sortOrder: { type: "string", enum: ["asc", "desc"] },
-        limit: { type: "number" },
-      },
-      required: ["dbPath", "collection"],
-    },
-  },
-  {
-    name: "zylon_compact",
-    description: "Compact sealed WAL segments to reclaim space.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        dbPath: { type: "string" },
-      },
-      required: ["dbPath"],
-    },
-  },
-];
-
-async function withDb<T>(dbPath: string, fn: (db: ZylonDB) => Promise<T>): Promise<T> {
-  const db = await ZylonDB.open(dbPath);
-  try {
-    return await fn(db);
-  } finally {
-    await db.close();
-  }
-}
-
-export async function handleMcpRequest(
-  req: JsonRpcRequest
-): Promise<JsonRpcResponse | null> {
-  if (req.id === undefined) {
-    return null; // Notification, no response required.
-  }
-  const id = req.id;
-
-  try {
-    switch (req.method) {
-      case "initialize":
-        return {
-          jsonrpc: "2.0",
-          id,
-          result: {
-            protocolVersion: "2024-11-05",
-            capabilities: { tools: {} },
-            serverInfo: { name: "zylondb-mcp", version: "0.1.0" },
-          },
-        };
-      case "tools/list":
-        return {
-          jsonrpc: "2.0",
-          id,
-          result: { tools: TOOLS },
-        };
-      case "tools/call": {
-        const params = req.params ?? {};
-        const name = String(params.name ?? "");
-        const args = (params.arguments ?? {}) as Record<string, unknown>;
-        const data = await dispatchTool(name, args);
-        return {
-          jsonrpc: "2.0",
-          id,
-          result: {
-            content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
-          },
-        };
-      }
-      default:
-        return {
-          jsonrpc: "2.0",
-          id,
-          error: { code: -32601, message: `Method not found: ${req.method}` },
-        };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--stdio") {
+      mode = "stdio";
+    } else if (arg === "--proxy" && argv[i + 1]) {
+      mode = "proxy";
+      proxyUrl = argv[++i];
+    } else if ((arg === "--db" || arg === "-d") && argv[i + 1]) {
+      dbPath = argv[++i];
+    } else if ((arg === "--host" || arg === "-H") && argv[i + 1]) {
+      host = argv[++i];
+    } else if ((arg === "--port" || arg === "-p") && argv[i + 1]) {
+      port = Number(argv[++i]);
+    } else if (arg === "--path" && argv[i + 1]) {
+      path = argv[++i];
+    } else if ((arg === "--token" || arg === "-t") && argv[i + 1]) {
+      token = argv[++i];
     }
-  } catch (err) {
-    return {
-      jsonrpc: "2.0",
-      id,
-      error: { code: -32000, message: (err as Error).message },
-    };
   }
+
+  return { mode, dbPath, host, port, path, token, proxyUrl };
 }
 
-async function dispatchTool(
-  name: string,
-  args: Record<string, unknown>
-): Promise<unknown> {
-  const dbPath = String(args.dbPath ?? "");
-  if (!dbPath) throw new Error("Missing required argument 'dbPath'");
+async function runStdioService(service: ZylonMcpService): Promise<void> {
+  const rl = createInterface({ input: stdin, crlfDelay: Infinity });
+  let inFlight = Promise.resolve();
 
-  switch (name) {
-    case "zylon_stats":
-      return withDb(dbPath, async (db) => ({
-        stats: await db.stats(),
-        collections: await db.collections(),
-      }));
-    case "zylon_get": {
-      const col = String(args.collection ?? "");
-      const id = String(args.id ?? "");
-      return withDb(dbPath, (db) => db.collection(col).get(id));
-    }
-    case "zylon_insert": {
-      const col = String(args.collection ?? "");
-      const doc = (args.document ?? {}) as Record<string, unknown>;
-      return withDb(dbPath, (db) => db.collection(col).insert(doc));
-    }
-    case "zylon_query": {
-      const col = String(args.collection ?? "");
-      const where = (args.where ?? {}) as Record<string, unknown>;
-      const sortField = args.sortField ? String(args.sortField) : undefined;
-      const sortOrder = args.sortOrder === "desc" ? "desc" : "asc";
-      const limit = typeof args.limit === "number" ? args.limit : undefined;
-
-      return withDb(dbPath, async (db) => {
-        let q = db.collection(col).query();
-        for (const [field, val] of Object.entries(where)) {
-          q = q.where(field).eq(val);
+  rl.on("line", (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    inFlight = inFlight.then(async () => {
+      try {
+        const req = JSON.parse(trimmed) as JsonRpcRequest;
+        const res = await service.handleRequest(req);
+        if (res) {
+          stdout.write(`${JSON.stringify(res)}\n`);
         }
-        if (sortField) q = q.sort(sortField, sortOrder);
-        if (limit !== undefined) q = q.limit(limit);
-        return q.get();
-      });
-    }
-    case "zylon_compact":
-      return withDb(dbPath, (db) => db.compact());
-    default:
-      throw new Error(`Unknown tool '${name}'`);
+      } catch (err) {
+        const errRes: JsonRpcResponse = {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32700, message: `Parse error: ${(err as Error).message}` },
+        };
+        stdout.write(`${JSON.stringify(errRes)}\n`);
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) => {
+    rl.once("close", async () => {
+      await inFlight;
+      await service.close();
+      resolve();
+    });
+  });
+}
+
+async function main(): Promise<void> {
+  const opts = parseCliArgs(process.argv.slice(2));
+
+  if (opts.mode === "proxy") {
+    const url = opts.proxyUrl ?? "http://127.0.0.1:3100/mcp";
+    const proxy = startStdioProxy({ url, authToken: opts.token });
+    await proxy.closed;
+    return;
   }
+
+  if (!opts.dbPath) {
+    stderr.write(
+      "Usage: zylondb-mcp --db <dbPath> [--host 127.0.0.1] [--port 3100] [--token <secret>] [--stdio]\n" +
+        "   or: zylondb-mcp --proxy <http://host:port/mcp> [--token <secret>]\n"
+    );
+    process.exitCode = 1;
+    return;
+  }
+
+  const service = await ZylonMcpService.open({ dbPath: opts.dbPath });
+
+  if (opts.mode === "stdio") {
+    await runStdioService(service);
+    return;
+  }
+
+  const httpHandle = await startHttpMcpServer({
+    service,
+    host: opts.host,
+    port: opts.port,
+    path: opts.path,
+    authToken: opts.token,
+  });
+
+  stderr.write(
+    `ZylonDB MCP service listening at ${httpHandle.url} (db: ${service.dbPath})\n`
+  );
+
+  let shuttingDown = false;
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    await httpHandle.close();
+    await service.close();
+    process.exit(0);
+  };
+
+  process.once("SIGINT", () => void shutdown());
+  process.once("SIGTERM", () => void shutdown());
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  const rl = createInterface({ input: stdin, crlfDelay: Infinity });
-  rl.on("line", async (line) => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
-    try {
-      const req = JSON.parse(trimmed) as JsonRpcRequest;
-      const res = await handleMcpRequest(req);
-      if (res) {
-        stdout.write(`${JSON.stringify(res)}\n`);
-      }
-    } catch (err) {
-      const errRes: JsonRpcResponse = {
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: -32700, message: `Parse error: ${(err as Error).message}` },
-      };
-      stdout.write(`${JSON.stringify(errRes)}\n`);
-    }
-  });
+  await main();
 }

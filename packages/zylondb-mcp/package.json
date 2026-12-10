@@ -4,7 +4,8 @@
   "description": "MCP server for AI agent inspection and querying of ZylonDB databases",
   "type": "module",
   "bin": {
-    "zylondb-mcp": "./src/server.ts"
+    "zylondb-mcp": "./src/server.ts",
+    "zylondb-mcp-proxy": "./src/proxy.ts"
   },
   "scripts": {
     "test": "node --test ./test/mcp.test.ts"
