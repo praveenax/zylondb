@@ -137,6 +137,7 @@ impl SegmentedStorageEngine {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(&lock_path)?;
         lock_exclusive(&lock_file)?;
 
@@ -147,6 +148,7 @@ impl SegmentedStorageEngine {
                 .read(true)
                 .write(true)
                 .create(true)
+                .truncate(false)
                 .open(&first_path)?;
             initialize_or_validate_header(&mut file)?;
             segment_ids.push(1);

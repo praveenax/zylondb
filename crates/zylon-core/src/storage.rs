@@ -223,6 +223,7 @@ impl StorageEngine {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(&path)?;
 
         lock_exclusive(&file)?;
@@ -752,7 +753,7 @@ pub(crate) fn read_record_value(
     file.read_exact(&mut header)?;
 
     let size = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
-    if size < 9 || size > MAX_RECORD_SIZE {
+    if !(9..=MAX_RECORD_SIZE).contains(&size) {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             "Invalid indexed record size",

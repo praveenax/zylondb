@@ -80,15 +80,56 @@ fn api() -> &'static NapiApi {
     static API: OnceLock<NapiApi> = OnceLock::new();
     API.get_or_init(|| unsafe {
         NapiApi {
-            create_function: std::mem::transmute(load_sym(c"napi_create_function")),
-            set_named_property: std::mem::transmute(load_sym(c"napi_set_named_property")),
-            get_cb_info: std::mem::transmute(load_sym(c"napi_get_cb_info")),
-            get_value_string_utf8: std::mem::transmute(load_sym(c"napi_get_value_string_utf8")),
-            get_value_double: std::mem::transmute(load_sym(c"napi_get_value_double")),
-            create_double: std::mem::transmute(load_sym(c"napi_create_double")),
-            create_string_utf8: std::mem::transmute(load_sym(c"napi_create_string_utf8")),
-            get_undefined: std::mem::transmute(load_sym(c"napi_get_undefined")),
-            throw_error: std::mem::transmute(load_sym(c"napi_throw_error")),
+            create_function: std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(
+                    NapiEnv,
+                    *const i8,
+                    usize,
+                    NapiCallback,
+                    *mut c_void,
+                    *mut NapiValue,
+                ) -> NapiStatus,
+            >(load_sym(c"napi_create_function")),
+            set_named_property: std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(NapiEnv, NapiValue, *const i8, NapiValue) -> NapiStatus,
+            >(load_sym(c"napi_set_named_property")),
+            get_cb_info: std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(
+                    NapiEnv,
+                    NapiCallbackInfo,
+                    *mut usize,
+                    *mut NapiValue,
+                    *mut NapiValue,
+                    *mut *mut c_void,
+                ) -> NapiStatus,
+            >(load_sym(c"napi_get_cb_info")),
+            get_value_string_utf8: std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(NapiEnv, NapiValue, *mut i8, usize, *mut usize) -> NapiStatus,
+            >(load_sym(c"napi_get_value_string_utf8")),
+            get_value_double: std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(NapiEnv, NapiValue, *mut f64) -> NapiStatus,
+            >(load_sym(c"napi_get_value_double")),
+            create_double: std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(NapiEnv, f64, *mut NapiValue) -> NapiStatus,
+            >(load_sym(c"napi_create_double")),
+            create_string_utf8: std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(NapiEnv, *const i8, usize, *mut NapiValue) -> NapiStatus,
+            >(load_sym(c"napi_create_string_utf8")),
+            get_undefined: std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(NapiEnv, *mut NapiValue) -> NapiStatus,
+            >(load_sym(c"napi_get_undefined")),
+            throw_error: std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(NapiEnv, *const i8, *const i8) -> NapiStatus,
+            >(load_sym(c"napi_throw_error")),
         }
     })
 }
@@ -279,6 +320,8 @@ unsafe fn export_fn(env: NapiEnv, exports: NapiValue, name: &CStr, cb: NapiCallb
 }
 
 #[no_mangle]
+/// # Safety
+/// `env` and `exports` must be valid Node-API handles provided by the Node.js runtime.
 pub unsafe extern "C" fn napi_register_module_v1(
     env: NapiEnv,
     exports: NapiValue,
