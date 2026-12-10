@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -48,6 +48,85 @@ pub struct CompactionStats {
     pub records_kept: usize,
     pub bytes_before: u64,
     pub bytes_after: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupStats {
+    pub records_exported: usize,
+    pub bytes_written: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SnapshotEntry {
+    value: String,
+    expires_at_ms: Option<u64>,
+}
+
+/// A point-in-time, read-only view of live database records.
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    entries: BTreeMap<String, SnapshotEntry>,
+}
+
+impl Snapshot {
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.entries.get(key).map(|e| e.value.as_str())
+    }
+
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn keys(&self) -> Vec<&str> {
+        self.entries.keys().map(String::as_str).collect()
+    }
+
+    pub fn scan_prefix(&self, prefix: &str) -> Vec<(&str, &str)> {
+        self.entries
+            .range(prefix.to_string()..)
+            .take_while(|(k, _)| k.starts_with(prefix))
+            .map(|(k, e)| (k.as_str(), e.value.as_str()))
+            .collect()
+    }
+
+    /// Export this point-in-time snapshot as a standalone, compacted database file.
+    pub fn export_to(&self, dest_path: impl AsRef<Path>) -> io::Result<BackupStats> {
+        let dest_path = dest_path.as_ref();
+        let temp_path = sibling_temp_path(dest_path, "backup");
+
+        let write_result = write_snapshot_file(
+            &temp_path,
+            self.entries
+                .iter()
+                .map(|(k, e)| (k.as_bytes(), e.value.as_bytes(), e.expires_at_ms)),
+        );
+
+        let (_, bytes_written) = match write_result {
+            Ok(res) => res,
+            Err(err) => {
+                let _ = fs::remove_file(&temp_path);
+                return Err(err);
+            }
+        };
+
+        if let Err(err) = fs::rename(&temp_path, dest_path) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(err);
+        }
+
+        Ok(BackupStats {
+            records_exported: self.entries.len(),
+            bytes_written,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -366,6 +445,48 @@ impl StorageEngine {
         before - self.index.len()
     }
 
+    /// Capture an isolated, point-in-time read-only snapshot of all live records.
+    pub fn snapshot(&mut self) -> io::Result<Snapshot> {
+        let now = now_ms();
+        let mut live: Vec<(Vec<u8>, u64, Option<u64>)> = self
+            .index
+            .iter()
+            .filter(|(_, entry)| !is_expired(entry.expires_at_ms, now))
+            .map(|(k, entry)| (k.clone(), entry.offset, entry.expires_at_ms))
+            .collect();
+        live.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut entries = BTreeMap::new();
+        for (key_bytes, offset, expires_at_ms) in live {
+            let value = read_record_value(self.file_mut(), offset, &key_bytes)?;
+            let key = String::from_utf8(key_bytes)
+                .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+            entries.insert(
+                key,
+                SnapshotEntry {
+                    value,
+                    expires_at_ms,
+                },
+            );
+        }
+
+        Ok(Snapshot { entries })
+    }
+
+    /// Flush pending writes and export a point-in-time backup to `dest_path`.
+    pub fn export_backup(&mut self, dest_path: impl AsRef<Path>) -> io::Result<BackupStats> {
+        let dest_path = dest_path.as_ref();
+        if paths_match(&self.path, dest_path) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "backup destination cannot be the active database file",
+            ));
+        }
+        self.sync()?;
+        let snapshot = self.snapshot()?;
+        snapshot.export_to(dest_path)
+    }
+
     pub fn apply_batch(&mut self, batch: WriteBatch) -> io::Result<()> {
         if batch.ops.is_empty() {
             return Ok(());
@@ -440,7 +561,7 @@ impl StorageEngine {
     /// overwritten and deleted entries.
     pub fn compact(&mut self) -> io::Result<CompactionStats> {
         let bytes_before = self.file().metadata()?.len();
-        let temp_path = compaction_temp_path(&self.path);
+        let temp_path = sibling_temp_path(&self.path, "compact");
 
         let now = now_ms();
         let mut entries: Vec<(Vec<u8>, u64, Option<u64>)> = self
@@ -451,57 +572,24 @@ impl StorageEngine {
             .collect();
         entries.sort_by_key(|(_, offset, _)| *offset);
 
-        let mut temp_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&temp_path)?;
+        let mut materialized = Vec::with_capacity(entries.len());
+        for (key_bytes, old_offset, expires_at_ms) in entries {
+            let value = read_record_value(self.file_mut(), old_offset, &key_bytes)?;
+            materialized.push((key_bytes, value, expires_at_ms));
+        }
 
-        let write_result = (|| -> io::Result<(HashMap<Vec<u8>, IndexEntry>, u64)> {
-            temp_file.write_all(FILE_MAGIC)?;
-            temp_file.write_all(&FILE_VERSION.to_le_bytes())?;
-
-            let mut new_index = HashMap::with_capacity(entries.len());
-            let mut new_offset = FILE_HEADER_SIZE;
-
-            for (key_bytes, old_offset, expires_at_ms) in entries {
-                let value = read_record_value(self.file_mut(), old_offset, &key_bytes)?;
-                let operation = if expires_at_ms.is_some() {
-                    OP_PUT_TTL
-                } else {
-                    OP_PUT
-                };
-                let record =
-                    encode_record(operation, &key_bytes, value.as_bytes(), expires_at_ms)?;
-                let record_size = record.len() as u64;
-                temp_file.write_all(&record)?;
-                new_index.insert(
-                    key_bytes,
-                    IndexEntry {
-                        offset: new_offset,
-                        record_size,
-                        expires_at_ms,
-                    },
-                );
-                new_offset += record_size;
-            }
-
-            temp_file.sync_all()?;
-            let bytes_after = temp_file.metadata()?.len();
-            Ok((new_index, bytes_after))
-        })();
-
-        let (new_index, bytes_after) = match write_result {
+        let (new_index, bytes_after) = match write_snapshot_file(
+            &temp_path,
+            materialized
+                .iter()
+                .map(|(k, v, exp)| (k.as_slice(), v.as_bytes(), *exp)),
+        ) {
             Ok(result) => result,
             Err(err) => {
-                drop(temp_file);
                 let _ = fs::remove_file(&temp_path);
                 return Err(err);
             }
         };
-
-        drop(temp_file);
 
         // Close the active file handle before replacing it so rename succeeds on Windows.
         drop(self.file.take());
@@ -550,10 +638,63 @@ fn is_expired(expires_at_ms: Option<u64>, now: u64) -> bool {
     matches!(expires_at_ms, Some(exp) if now >= exp)
 }
 
-fn compaction_temp_path(path: &Path) -> PathBuf {
+fn sibling_temp_path(path: &Path, suffix: &str) -> PathBuf {
     let mut os_str = path.as_os_str().to_os_string();
-    os_str.push(".compact");
+    os_str.push(".");
+    os_str.push(suffix);
     PathBuf::from(os_str)
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn write_snapshot_file<'a>(
+    temp_path: &Path,
+    records: impl Iterator<Item = (&'a [u8], &'a [u8], Option<u64>)>,
+) -> io::Result<(HashMap<Vec<u8>, IndexEntry>, u64)> {
+    let mut temp_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(temp_path)?;
+
+    temp_file.write_all(FILE_MAGIC)?;
+    temp_file.write_all(&FILE_VERSION.to_le_bytes())?;
+
+    let mut new_index = HashMap::new();
+    let mut new_offset = FILE_HEADER_SIZE;
+
+    for (key_bytes, value_bytes, expires_at_ms) in records {
+        let operation = if expires_at_ms.is_some() {
+            OP_PUT_TTL
+        } else {
+            OP_PUT
+        };
+        let record = encode_record(operation, key_bytes, value_bytes, expires_at_ms)?;
+        let record_size = record.len() as u64;
+        temp_file.write_all(&record)?;
+        new_index.insert(
+            key_bytes.to_vec(),
+            IndexEntry {
+                offset: new_offset,
+                record_size,
+                expires_at_ms,
+            },
+        );
+        new_offset += record_size;
+    }
+
+    temp_file.sync_all()?;
+    let bytes_written = temp_file.metadata()?.len();
+    Ok((new_index, bytes_written))
 }
 
 fn encode_record(

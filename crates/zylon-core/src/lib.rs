@@ -15,4 +15,6 @@ mod tests {
 
 pub mod storage;
 
-pub use storage::{CompactionStats, StorageEngine, StorageStats, SyncPolicy, WriteBatch};
+pub use storage::{
+    BackupStats, CompactionStats, Snapshot, StorageEngine, StorageStats, SyncPolicy, WriteBatch,
+};

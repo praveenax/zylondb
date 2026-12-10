@@ -18,9 +18,9 @@ This checklist tracks implemented capabilities and planned features across the Z
 - [x] Log compaction: `compact` to reclaim space from overwritten and deleted records
 - [x] Configurable sync policy (`SyncPolicy::Always`, `SyncPolicy::Batch`, `SyncPolicy::Periodic`, `SyncPolicy::Never`) with explicit `sync()`
 - [x] Key-value TTL / automatic record expiration (`put_with_ttl`, `WriteBatch::put_with_ttl`, `ttl`, `purge_expired`)
+- [x] Snapshots & point-in-time backup export (`snapshot`, `Snapshot::export_to`, `export_backup`)
 
 ### Planned
-- [ ] Snapshots & point-in-time backup export
 - [ ] Multi-file segmented WAL with background compaction
 
 ## 2. Disk & Document Engine (`crates/zylon-storage`)

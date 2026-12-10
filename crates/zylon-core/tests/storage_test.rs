@@ -433,6 +433,80 @@ fn expires_ttl_records_automatically_and_compacts_them() {
     assert_eq!(reopened.get("batch-short").unwrap(), None);
 }
 
+#[test]
+fn captures_isolated_snapshots_and_exports_point_in_time_backups() {
+    let path = TempLog::new("snapshot-source");
+    let backup_path = TempLog::new("snapshot-backup");
+    let direct_backup_path = TempLog::new("direct-backup");
+
+    let mut db = StorageEngine::open(path.path()).unwrap();
+    db.put("user:1", "Alice").unwrap();
+    db.put("user:2", "Bob").unwrap();
+    db.put_with_ttl("session:1", "active", std::time::Duration::from_secs(60))
+        .unwrap();
+    db.put_with_ttl("expired:1", "gone", std::time::Duration::ZERO)
+        .unwrap();
+
+    let snapshot = db.snapshot().unwrap();
+    assert!(!snapshot.is_empty());
+    assert_eq!(snapshot.len(), 3);
+    assert!(snapshot.contains_key("user:1"));
+    assert!(!snapshot.contains_key("expired:1"));
+    assert_eq!(snapshot.get("user:1"), Some("Alice"));
+    assert_eq!(
+        snapshot.keys(),
+        vec!["session:1", "user:1", "user:2"]
+    );
+    assert_eq!(
+        snapshot.scan_prefix("user:"),
+        vec![("user:1", "Alice"), ("user:2", "Bob")]
+    );
+
+    // Mutate the live database after capturing the snapshot.
+    db.put("user:1", "Alicia").unwrap();
+    db.delete("user:2").unwrap();
+    db.put("user:3", "Charlie").unwrap();
+
+    // Snapshot remains isolated at the point in time it was taken.
+    assert_eq!(snapshot.get("user:1"), Some("Alice"));
+    assert_eq!(snapshot.get("user:2"), Some("Bob"));
+    assert_eq!(snapshot.get("user:3"), None);
+
+    // Export the earlier snapshot and open it as an independent database.
+    let snap_stats = snapshot.export_to(backup_path.path()).unwrap();
+    assert_eq!(snap_stats.records_exported, 3);
+    assert!(snap_stats.bytes_written > 12);
+
+    let mut restored = StorageEngine::open(backup_path.path()).unwrap();
+    assert_eq!(restored.get("user:1").unwrap(), Some("Alice".to_string()));
+    assert_eq!(restored.get("user:2").unwrap(), Some("Bob".to_string()));
+    assert_eq!(restored.get("user:3").unwrap(), None);
+    assert_eq!(
+        restored.get("session:1").unwrap(),
+        Some("active".to_string())
+    );
+    assert!(restored.ttl("session:1").is_some());
+
+    // Exporting directly to the active database path must be rejected.
+    let same_path_err = db.export_backup(path.path()).unwrap_err();
+    assert_eq!(same_path_err.kind(), ErrorKind::InvalidInput);
+
+    // Direct backup captures the latest mutated state.
+    let direct_stats = db.export_backup(direct_backup_path.path()).unwrap();
+    assert_eq!(direct_stats.records_exported, 3);
+
+    let mut direct_restored = StorageEngine::open(direct_backup_path.path()).unwrap();
+    assert_eq!(
+        direct_restored.get("user:1").unwrap(),
+        Some("Alicia".to_string())
+    );
+    assert_eq!(direct_restored.get("user:2").unwrap(), None);
+    assert_eq!(
+        direct_restored.get("user:3").unwrap(),
+        Some("Charlie".to_string())
+    );
+}
+
 struct TempLog(PathBuf);
 
 impl TempLog {
