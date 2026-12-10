@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use zylon_core::StorageEngine;
+use zylon_core::{StorageEngine, WriteBatch};
 
 #[test]
 fn persists_updates_and_deletes() {
@@ -187,6 +187,152 @@ fn exclusive_lock_rejects_a_second_open_until_drop() {
 
     let mut reopened = StorageEngine::open(path.path()).unwrap();
     assert_eq!(reopened.get("user:1").unwrap(), Some("Alice".to_string()));
+}
+
+#[test]
+fn tracks_key_existence_count_and_sorted_keys() {
+    let path = TempLog::new("key-metadata");
+    let mut db = StorageEngine::open(path.path()).unwrap();
+
+    assert!(db.is_empty());
+    assert_eq!(db.len(), 0);
+    assert!(!db.contains_key("user:1"));
+
+    db.put("user:2", "Bob").unwrap();
+    db.put("user:1", "Alice").unwrap();
+    db.put("post:1", "Hello").unwrap();
+
+    assert!(!db.is_empty());
+    assert_eq!(db.len(), 3);
+    assert!(db.contains_key("user:1"));
+    assert_eq!(
+        db.keys(),
+        vec![
+            "post:1".to_string(),
+            "user:1".to_string(),
+            "user:2".to_string()
+        ]
+    );
+
+    db.delete("user:1").unwrap();
+    assert!(!db.contains_key("user:1"));
+    assert_eq!(db.len(), 2);
+}
+
+#[test]
+fn scans_keys_by_prefix_in_sorted_order() {
+    let path = TempLog::new("prefix-scan");
+    let mut db = StorageEngine::open(path.path()).unwrap();
+
+    db.put("user:2", "Bob").unwrap();
+    db.put("post:1", "Hello").unwrap();
+    db.put("user:1", "Alice").unwrap();
+    db.put("user:3", "Charlie").unwrap();
+
+    let users = db.scan_prefix("user:").unwrap();
+    assert_eq!(
+        users,
+        vec![
+            ("user:1".to_string(), "Alice".to_string()),
+            ("user:2".to_string(), "Bob".to_string()),
+            ("user:3".to_string(), "Charlie".to_string()),
+        ]
+    );
+
+    assert_eq!(db.scan_prefix("order:").unwrap(), vec![]);
+}
+
+#[test]
+fn applies_write_batch_atomically_and_rejects_invalid_batch() {
+    let path = TempLog::new("write-batch");
+    {
+        let mut db = StorageEngine::open(path.path()).unwrap();
+        db.put("user:1", "Alice").unwrap();
+
+        let empty_batch = WriteBatch::new();
+        assert!(empty_batch.is_empty());
+        db.apply_batch(empty_batch).unwrap();
+
+        let mut batch = WriteBatch::new();
+        batch.put("user:2", "Bob");
+        batch.put("user:3", "Charlie");
+        batch.delete("user:1");
+        assert_eq!(batch.len(), 3);
+        db.apply_batch(batch).unwrap();
+
+        assert_eq!(db.get("user:1").unwrap(), None);
+        assert_eq!(db.get("user:2").unwrap(), Some("Bob".to_string()));
+        assert_eq!(db.get("user:3").unwrap(), Some("Charlie".to_string()));
+
+        // Invalid empty key should fail before writing any record in the batch.
+        let size_before = file_len(path.path());
+        let mut bad_batch = WriteBatch::new();
+        bad_batch.put("user:4", "Dave");
+        bad_batch.put("", "Invalid");
+        let err = db.apply_batch(bad_batch).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(file_len(path.path()), size_before);
+        assert_eq!(db.get("user:4").unwrap(), None);
+    }
+
+    let mut reopened = StorageEngine::open(path.path()).unwrap();
+    assert_eq!(reopened.get("user:1").unwrap(), None);
+    assert_eq!(reopened.get("user:2").unwrap(), Some("Bob".to_string()));
+    assert_eq!(reopened.get("user:3").unwrap(), Some("Charlie".to_string()));
+}
+
+#[test]
+fn reports_stats_and_compacts_dead_records() {
+    let path = TempLog::new("compact");
+    let mut db = StorageEngine::open(path.path()).unwrap();
+
+    db.put("user:1", "Alice").unwrap();
+    db.put("user:2", "Bob").unwrap();
+    db.put("user:1", "Alicia").unwrap();
+    db.delete("user:2").unwrap();
+
+    let stats_before = db.stats().unwrap();
+    assert_eq!(stats_before.live_keys, 1);
+    assert!(stats_before.reclaimable_bytes > 0);
+    assert_eq!(
+        stats_before.file_size,
+        stats_before.live_bytes + stats_before.reclaimable_bytes
+    );
+
+    let compaction = db.compact().unwrap();
+    assert_eq!(compaction.records_kept, 1);
+    assert_eq!(compaction.bytes_before, stats_before.file_size);
+    assert!(compaction.bytes_after < compaction.bytes_before);
+
+    let stats_after = db.stats().unwrap();
+    assert_eq!(stats_after.live_keys, 1);
+    assert_eq!(stats_after.reclaimable_bytes, 0);
+    assert_eq!(stats_after.file_size, stats_after.live_bytes);
+
+    // Exclusive lock must still be held after compaction.
+    let lock_err = match StorageEngine::open(path.path()) {
+        Ok(_) => panic!("second open succeeded while compacted database was locked"),
+        Err(error) => error,
+    };
+    assert_eq!(lock_err.kind(), ErrorKind::WouldBlock);
+
+    assert_eq!(db.get("user:1").unwrap(), Some("Alicia".to_string()));
+    assert_eq!(db.get("user:2").unwrap(), None);
+
+    // Verify new writes after compaction and persistence across reopen.
+    db.put("user:3", "Charlie").unwrap();
+    drop(db);
+
+    let mut reopened = StorageEngine::open(path.path()).unwrap();
+    assert_eq!(reopened.get("user:1").unwrap(), Some("Alicia".to_string()));
+    assert_eq!(reopened.get("user:3").unwrap(), Some("Charlie".to_string()));
+
+    // Compacting an empty database leaves only the 12-byte header.
+    reopened.delete("user:1").unwrap();
+    reopened.delete("user:3").unwrap();
+    let empty_compaction = reopened.compact().unwrap();
+    assert_eq!(empty_compaction.records_kept, 0);
+    assert_eq!(empty_compaction.bytes_after, 12);
 }
 
 struct TempLog(PathBuf);

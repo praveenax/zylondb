@@ -1,20 +1,83 @@
 use std::{
     collections::HashMap,
-    fs::{File, OpenOptions, TryLockError},
+    fs::{self, File, OpenOptions, TryLockError},
     io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 const MAX_RECORD_SIZE: usize = 16 * 1024 * 1024;
 const FILE_MAGIC: &[u8; 8] = b"ZYLONDB\0";
 const FILE_VERSION: u32 = 1;
 const FILE_HEADER_SIZE: u64 = 12;
+const RECORD_HEADER_SIZE: u64 = 8;
 const OP_PUT: u8 = 1;
 const OP_DELETE: u8 = 2;
 
+#[derive(Debug, Clone, Copy)]
+struct IndexEntry {
+    offset: u64,
+    record_size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageStats {
+    pub live_keys: usize,
+    pub file_size: u64,
+    pub live_bytes: u64,
+    pub reclaimable_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactionStats {
+    pub records_kept: usize,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+}
+
+#[derive(Debug, Clone)]
+enum BatchOp {
+    Put { key: String, value: String },
+    Delete { key: String },
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct WriteBatch {
+    ops: Vec<BatchOp>,
+}
+
+impl WriteBatch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn put(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        self.ops.push(BatchOp::Put {
+            key: key.into(),
+            value: value.into(),
+        });
+    }
+
+    pub fn delete(&mut self, key: impl Into<String>) {
+        self.ops.push(BatchOp::Delete { key: key.into() });
+    }
+
+    pub fn len(&self) -> usize {
+        self.ops.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.ops.clear();
+    }
+}
+
 pub struct StorageEngine {
-    file: File,
-    index: HashMap<Vec<u8>, u64>,
+    path: PathBuf,
+    file: Option<File>,
+    index: HashMap<Vec<u8>, IndexEntry>,
 }
 
 impl StorageEngine {
@@ -29,117 +92,59 @@ impl StorageEngine {
     /// and synced. A damaged record with bytes after it is left unchanged and
     /// returned as an error, so recovery does not discard later records.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref().to_path_buf();
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
-            .open(path)?;
+            .open(&path)?;
 
         lock_exclusive(&file)?;
         initialize_or_validate_header(&mut file)?;
         let index = recover(&mut file)?;
 
-        Ok(Self { file, index })
+        Ok(Self {
+            path,
+            file: Some(file),
+            index,
+        })
     }
 
-    fn append(&mut self, operation: u8, key: &[u8], value: &[u8]) -> io::Result<u64> {
-        if key.is_empty() || key.len() > u32::MAX as usize || value.len() > u32::MAX as usize {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                "Invalid key or value size",
-            ));
-        }
+    fn file(&self) -> &File {
+        self.file.as_ref().expect("storage file handle is open")
+    }
 
-        let size = 9usize
-            .checked_add(key.len())
-            .and_then(|n| n.checked_add(value.len()))
-            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "Record too large"))?;
+    fn file_mut(&mut self) -> &mut File {
+        self.file.as_mut().expect("storage file handle is open")
+    }
 
-        if size > MAX_RECORD_SIZE {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                "Record exceeds size limit",
-            ));
-        }
+    fn append(&mut self, operation: u8, key: &[u8], value: &[u8]) -> io::Result<IndexEntry> {
+        let record = encode_record(operation, key, value)?;
+        let record_size = record.len() as u64;
+        let file = self.file_mut();
+        let offset = file.seek(SeekFrom::End(0))?;
 
-        let mut payload = Vec::with_capacity(size);
-        payload.push(operation);
-        payload.extend_from_slice(&(key.len() as u32).to_le_bytes());
-        payload.extend_from_slice(&(value.len() as u32).to_le_bytes());
-        payload.extend_from_slice(key);
-        payload.extend_from_slice(value);
+        file.write_all(&record)?;
+        file.sync_all()?;
 
-        let checksum = crc32fast::hash(&payload);
-        let offset = self.file.seek(SeekFrom::End(0))?;
-
-        self.file.write_all(&(size as u32).to_le_bytes())?;
-        self.file.write_all(&checksum.to_le_bytes())?;
-        self.file.write_all(&payload)?;
-        self.file.sync_all()?;
-
-        Ok(offset)
+        Ok(IndexEntry {
+            offset,
+            record_size,
+        })
     }
 
     pub fn put(&mut self, key: &str, value: &str) -> io::Result<()> {
-        let offset = self.append(OP_PUT, key.as_bytes(), value.as_bytes())?;
-        self.index.insert(key.as_bytes().to_vec(), offset);
+        let entry = self.append(OP_PUT, key.as_bytes(), value.as_bytes())?;
+        self.index.insert(key.as_bytes().to_vec(), entry);
         Ok(())
     }
 
     pub fn get(&mut self, key: &str) -> io::Result<Option<String>> {
-        let Some(&offset) = self.index.get(key.as_bytes()) else {
+        let Some(&entry) = self.index.get(key.as_bytes()) else {
             return Ok(None);
         };
 
-        self.file.seek(SeekFrom::Start(offset))?;
-
-        let mut header = [0u8; 8];
-        self.file.read_exact(&mut header)?;
-
-        let size = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
-
-        if size < 9 || size > MAX_RECORD_SIZE {
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                "Invalid indexed record size",
-            ));
-        }
-
-        let checksum = u32::from_le_bytes(header[4..8].try_into().unwrap());
-
-        let mut payload = vec![0u8; size];
-        self.file.read_exact(&mut payload)?;
-
-        if crc32fast::hash(&payload) != checksum {
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                "Indexed record checksum mismatch",
-            ));
-        }
-
-        if payload[0] != OP_PUT {
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                "Index points to non-value record",
-            ));
-        }
-
-        let key_len = u32::from_le_bytes(payload[1..5].try_into().unwrap()) as usize;
-
-        let value_len = u32::from_le_bytes(payload[5..9].try_into().unwrap()) as usize;
-
-        if key_len.checked_add(value_len) != Some(size - 9)
-            || payload.get(9..9 + key_len) != Some(key.as_bytes())
-        {
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                "Indexed record layout mismatch",
-            ));
-        }
-
-        let value = String::from_utf8(payload[9 + key_len..].to_vec())
-            .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
-
+        let value = read_record_value(self.file_mut(), entry.offset, key.as_bytes())?;
         Ok(Some(value))
     }
 
@@ -148,6 +153,289 @@ impl StorageEngine {
         self.index.remove(key.as_bytes());
         Ok(())
     }
+
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.index.contains_key(key.as_bytes())
+    }
+
+    pub fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    pub fn keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .index
+            .keys()
+            .filter_map(|k| String::from_utf8(k.clone()).ok())
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    pub fn scan_prefix(&mut self, prefix: &str) -> io::Result<Vec<(String, String)>> {
+        let prefix_bytes = prefix.as_bytes();
+        let mut matches: Vec<(Vec<u8>, u64)> = self
+            .index
+            .iter()
+            .filter(|(k, _)| k.starts_with(prefix_bytes))
+            .map(|(k, entry)| (k.clone(), entry.offset))
+            .collect();
+        matches.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut results = Vec::with_capacity(matches.len());
+        for (key_bytes, offset) in matches {
+            let value = read_record_value(self.file_mut(), offset, &key_bytes)?;
+            let key = String::from_utf8(key_bytes)
+                .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+            results.push((key, value));
+        }
+        Ok(results)
+    }
+
+    pub fn stats(&self) -> io::Result<StorageStats> {
+        let file_size = self.file().metadata()?.len();
+        let live_payload_bytes: u64 = self.index.values().map(|e| e.record_size).sum();
+        let live_bytes = FILE_HEADER_SIZE.saturating_add(live_payload_bytes);
+        let reclaimable_bytes = file_size.saturating_sub(live_bytes);
+
+        Ok(StorageStats {
+            live_keys: self.index.len(),
+            file_size,
+            live_bytes,
+            reclaimable_bytes,
+        })
+    }
+
+    pub fn apply_batch(&mut self, batch: WriteBatch) -> io::Result<()> {
+        if batch.ops.is_empty() {
+            return Ok(());
+        }
+
+        let mut encoded_ops = Vec::with_capacity(batch.ops.len());
+        let mut total_bytes = 0usize;
+        for op in &batch.ops {
+            let record = match op {
+                BatchOp::Put { key, value } => {
+                    encode_record(OP_PUT, key.as_bytes(), value.as_bytes())?
+                }
+                BatchOp::Delete { key } => encode_record(OP_DELETE, key.as_bytes(), &[])?,
+            };
+            total_bytes = total_bytes
+                .checked_add(record.len())
+                .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "Batch too large"))?;
+            encoded_ops.push((op, record));
+        }
+
+        let mut buffer = Vec::with_capacity(total_bytes);
+        let base_offset = self.file_mut().seek(SeekFrom::End(0))?;
+        let mut current_offset = base_offset;
+        let mut staged_entries = Vec::with_capacity(encoded_ops.len());
+
+        for (op, record) in encoded_ops {
+            let record_size = record.len() as u64;
+            buffer.extend_from_slice(&record);
+            staged_entries.push((op, current_offset, record_size));
+            current_offset += record_size;
+        }
+
+        let file = self.file_mut();
+        file.write_all(&buffer)?;
+        file.sync_all()?;
+
+        for (op, offset, record_size) in staged_entries {
+            match op {
+                BatchOp::Put { key, .. } => {
+                    self.index.insert(
+                        key.as_bytes().to_vec(),
+                        IndexEntry {
+                            offset,
+                            record_size,
+                        },
+                    );
+                }
+                BatchOp::Delete { key } => {
+                    self.index.remove(key.as_bytes());
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Rewrite the log to contain only live records, reclaiming space from
+    /// overwritten and deleted entries.
+    pub fn compact(&mut self) -> io::Result<CompactionStats> {
+        let bytes_before = self.file().metadata()?.len();
+        let temp_path = compaction_temp_path(&self.path);
+
+        let mut entries: Vec<(Vec<u8>, u64)> = self
+            .index
+            .iter()
+            .map(|(k, e)| (k.clone(), e.offset))
+            .collect();
+        entries.sort_by_key(|(_, offset)| *offset);
+
+        let mut temp_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&temp_path)?;
+
+        let write_result = (|| -> io::Result<(HashMap<Vec<u8>, IndexEntry>, u64)> {
+            temp_file.write_all(FILE_MAGIC)?;
+            temp_file.write_all(&FILE_VERSION.to_le_bytes())?;
+
+            let mut new_index = HashMap::with_capacity(entries.len());
+            let mut new_offset = FILE_HEADER_SIZE;
+
+            for (key_bytes, old_offset) in entries {
+                let value = read_record_value(self.file_mut(), old_offset, &key_bytes)?;
+                let record = encode_record(OP_PUT, &key_bytes, value.as_bytes())?;
+                let record_size = record.len() as u64;
+                temp_file.write_all(&record)?;
+                new_index.insert(
+                    key_bytes,
+                    IndexEntry {
+                        offset: new_offset,
+                        record_size,
+                    },
+                );
+                new_offset += record_size;
+            }
+
+            temp_file.sync_all()?;
+            let bytes_after = temp_file.metadata()?.len();
+            Ok((new_index, bytes_after))
+        })();
+
+        let (new_index, bytes_after) = match write_result {
+            Ok(result) => result,
+            Err(err) => {
+                drop(temp_file);
+                let _ = fs::remove_file(&temp_path);
+                return Err(err);
+            }
+        };
+
+        drop(temp_file);
+
+        // Close the active file handle before replacing it so rename succeeds on Windows.
+        drop(self.file.take());
+
+        if let Err(err) = fs::rename(&temp_path, &self.path) {
+            let _ = fs::remove_file(&temp_path);
+            if let Ok(reopened) = OpenOptions::new().read(true).write(true).open(&self.path) {
+                let _ = lock_exclusive(&reopened);
+                self.file = Some(reopened);
+            }
+            return Err(err);
+        }
+
+        let new_file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        lock_exclusive(&new_file)?;
+        self.file = Some(new_file);
+        self.index = new_index;
+
+        Ok(CompactionStats {
+            records_kept: self.index.len(),
+            bytes_before,
+            bytes_after,
+        })
+    }
+}
+
+fn compaction_temp_path(path: &Path) -> PathBuf {
+    let mut os_str = path.as_os_str().to_os_string();
+    os_str.push(".compact");
+    PathBuf::from(os_str)
+}
+
+fn encode_record(operation: u8, key: &[u8], value: &[u8]) -> io::Result<Vec<u8>> {
+    if key.is_empty() || key.len() > u32::MAX as usize || value.len() > u32::MAX as usize {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "Invalid key or value size",
+        ));
+    }
+
+    let size = 9usize
+        .checked_add(key.len())
+        .and_then(|n| n.checked_add(value.len()))
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "Record too large"))?;
+
+    if size > MAX_RECORD_SIZE {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "Record exceeds size limit",
+        ));
+    }
+
+    let mut record = Vec::with_capacity(RECORD_HEADER_SIZE as usize + size);
+    record.extend_from_slice(&(size as u32).to_le_bytes());
+    record.extend_from_slice(&[0u8; 4]); // placeholder for checksum
+    record.push(operation);
+    record.extend_from_slice(&(key.len() as u32).to_le_bytes());
+    record.extend_from_slice(&(value.len() as u32).to_le_bytes());
+    record.extend_from_slice(key);
+    record.extend_from_slice(value);
+
+    let checksum = crc32fast::hash(&record[RECORD_HEADER_SIZE as usize..]);
+    record[4..8].copy_from_slice(&checksum.to_le_bytes());
+
+    Ok(record)
+}
+
+fn read_record_value(file: &mut File, offset: u64, expected_key: &[u8]) -> io::Result<String> {
+    file.seek(SeekFrom::Start(offset))?;
+
+    let mut header = [0u8; RECORD_HEADER_SIZE as usize];
+    file.read_exact(&mut header)?;
+
+    let size = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+    if size < 9 || size > MAX_RECORD_SIZE {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "Invalid indexed record size",
+        ));
+    }
+
+    let checksum = u32::from_le_bytes(header[4..8].try_into().unwrap());
+    let mut payload = vec![0u8; size];
+    file.read_exact(&mut payload)?;
+
+    if crc32fast::hash(&payload) != checksum {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "Indexed record checksum mismatch",
+        ));
+    }
+
+    if payload[0] != OP_PUT {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "Index points to non-value record",
+        ));
+    }
+
+    let key_len = u32::from_le_bytes(payload[1..5].try_into().unwrap()) as usize;
+    let value_len = u32::from_le_bytes(payload[5..9].try_into().unwrap()) as usize;
+
+    if key_len.checked_add(value_len) != Some(size - 9)
+        || payload.get(9..9 + key_len) != Some(expected_key)
+    {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "Indexed record layout mismatch",
+        ));
+    }
+
+    String::from_utf8(payload[9 + key_len..].to_vec())
+        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
 }
 
 fn lock_exclusive(file: &File) -> io::Result<()> {
@@ -161,20 +449,20 @@ fn lock_exclusive(file: &File) -> io::Result<()> {
     }
 }
 
-fn recover(file: &mut File) -> io::Result<HashMap<Vec<u8>, u64>> {
-        let file_len = file.seek(SeekFrom::End(0))?;
+fn recover(file: &mut File) -> io::Result<HashMap<Vec<u8>, IndexEntry>> {
+    let file_len = file.seek(SeekFrom::End(0))?;
     let mut index = HashMap::new();
-        let mut offset = FILE_HEADER_SIZE;
+    let mut offset = FILE_HEADER_SIZE;
 
     while offset < file_len {
         let remaining = file_len - offset;
-        if remaining < 8 {
+        if remaining < RECORD_HEADER_SIZE {
             discard_torn_tail(file, offset)?;
             break;
         }
 
         file.seek(SeekFrom::Start(offset))?;
-        let mut header = [0u8; 8];
+        let mut header = [0u8; RECORD_HEADER_SIZE as usize];
         if let Err(error) = file.read_exact(&mut header) {
             if error.kind() == ErrorKind::UnexpectedEof {
                 discard_torn_tail(file, offset)?;
@@ -185,7 +473,10 @@ fn recover(file: &mut File) -> io::Result<HashMap<Vec<u8>, u64>> {
 
         let size = u32::from_le_bytes(header[..4].try_into().unwrap()) as u64;
         let checksum = u32::from_le_bytes(header[4..8].try_into().unwrap());
-        let Some(record_end) = offset.checked_add(8).and_then(|end| end.checked_add(size)) else {
+        let Some(record_end) = offset
+            .checked_add(RECORD_HEADER_SIZE)
+            .and_then(|end| end.checked_add(size))
+        else {
             discard_torn_tail(file, offset)?;
             break;
         };
@@ -229,7 +520,8 @@ fn recover(file: &mut File) -> io::Result<HashMap<Vec<u8>, u64>> {
             ));
         }
 
-        apply_record(&mut index, &payload, offset)?;
+        let record_size = RECORD_HEADER_SIZE + size;
+        apply_record(&mut index, &payload, offset, record_size)?;
         offset = record_end;
     }
 
@@ -279,7 +571,12 @@ fn discard_torn_tail(file: &File, len: u64) -> io::Result<()> {
     file.sync_all()
 }
 
-fn apply_record(index: &mut HashMap<Vec<u8>, u64>, payload: &[u8], offset: u64) -> io::Result<()> {
+fn apply_record(
+    index: &mut HashMap<Vec<u8>, IndexEntry>,
+    payload: &[u8],
+    offset: u64,
+    record_size: u64,
+) -> io::Result<()> {
     if payload.len() < 9 {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
@@ -302,7 +599,13 @@ fn apply_record(index: &mut HashMap<Vec<u8>, u64>, payload: &[u8], offset: u64) 
 
     match operation {
         OP_PUT => {
-            index.insert(key, offset);
+            index.insert(
+                key,
+                IndexEntry {
+                    offset,
+                    record_size,
+                },
+            );
         }
         OP_DELETE if value_len == 0 => {
             index.remove(&key);

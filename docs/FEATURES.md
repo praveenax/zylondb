@@ -1,0 +1,55 @@
+# ZylonDB Feature Checklist
+
+This checklist tracks implemented capabilities and planned features across the ZylonDB workspace.
+
+## 1. Storage Engine (`crates/zylon-core`)
+
+### Implemented
+- [x] Append-only log file format with magic header (`ZYLONDB\0`) and versioning (`v1`)
+- [x] Exclusive file locking on open (`WouldBlock` on concurrent open, released on drop/crash)
+- [x] CRC32 checksums per record (`crc32fast`)
+- [x] Crash recovery: automatic truncation of torn tails and corrupt final records
+- [x] Corruption detection: reject mid-file checksum mismatches and invalid record lengths without data loss
+- [x] Basic CRUD primitives: `put`, `get`, `delete`
+- [x] Key inspection & metadata: `contains_key`, `len`, `is_empty`, `keys`
+- [x] Prefix range scan: `scan_prefix`
+- [x] Storage statistics: `stats` (live key count, file size, live bytes, reclaimable bytes)
+- [x] Batched writes: `WriteBatch` (`put`, `delete`, `apply_batch`) with single `sync_all` flush
+- [x] Log compaction: `compact` to reclaim space from overwritten and deleted records
+
+### Planned
+- [ ] Configurable sync policy (`SyncPolicy::Always`, `SyncPolicy::Batch`, `SyncPolicy::Periodic`)
+- [ ] Key-value TTL / automatic record expiration
+- [ ] Snapshots & point-in-time backup export
+- [ ] Multi-file segmented WAL with background compaction
+
+## 2. Disk & Document Engine (`crates/zylon-storage`)
+- [ ] Collection abstraction (namespaced document storage)
+- [ ] Auto-generated document IDs (UUID / ULID)
+- [ ] JSON / binary document serialization
+- [ ] Schema validation hooks (optional)
+
+## 3. Indexing (`crates/zylon-index`)
+- [ ] B-Tree secondary indexes for range queries (`gt`, `gte`, `lt`, `lte`)
+- [ ] Hash indexes for exact-match lookups
+- [ ] Compound / multi-field indexes
+- [ ] Unique constraint enforcement
+
+## 4. Query Engine (`crates/zylon-query`)
+- [ ] Fluent query builder AST (`where`, `and`, `or`, `not`)
+- [ ] Comparison operators (`eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `in`, `contains`)
+- [ ] Sorting (`sort` ascending/descending)
+- [ ] Pagination (`limit`, `offset`, cursor-based)
+- [ ] Projections (field selection) and aggregations (`count`, `sum`, `avg`)
+
+## 5. Node.js Native Bindings & TypeScript SDK (`crates/zylon-node`, `packages/zylondb`)
+- [ ] `napi-rs` bindings exposing async `open`, `close`, and collection operations
+- [ ] Idiomatic TypeScript SDK (`ZylonDB.open`, `db.collection`, typed queries)
+- [ ] Error mapping from Rust `io::Error` to typed JS/TS errors
+- [ ] Prebuilt native binaries for Windows, macOS, and Linux
+
+## 6. CLI & Developer Tooling (`packages/zylondb-cli`, `packages/zylondb-mcp`)
+- [ ] CLI (`zylondb`) for inspecting, compacting, and querying `.db` files
+- [ ] Interactive REPL shell
+- [ ] Benchmarks suite (`benchmarks/`) comparing throughput and latency
+- [ ] MCP server (`zylondb-mcp`) for AI agent database inspection
