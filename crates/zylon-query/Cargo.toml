@@ -5,3 +5,7 @@ edition = "2021"
 license = "MIT"
 description = "Query execution"
 publish = false
+
+[dependencies]
+zylon-storage = { path = "../zylon-storage" }
+zylon-index = { path = "../zylon-index" }

@@ -1,0 +1,370 @@
+use std::{cmp::Ordering, io};
+
+use zylon_index::{IndexKey, IndexKind, IndexManager};
+use zylon_storage::{Collection, Document, Value};
+
+use crate::ast::{CompareOp, Filter, SortOrder, SortSpec};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueryPage {
+    pub items: Vec<Document>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+}
+
+/// Fluent query builder and executor supporting filtering, sorting, pagination,
+/// projections, aggregations, and optional secondary-index acceleration.
+#[derive(Debug, Clone, Default)]
+pub struct Query {
+    filter: Option<Filter>,
+    sorts: Vec<SortSpec>,
+    offset: usize,
+    limit: Option<usize>,
+    after_cursor: Option<String>,
+    projection: Option<Vec<String>>,
+}
+
+impl Query {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn filter(mut self, filter: Filter) -> Self {
+        self.filter = Some(filter);
+        self
+    }
+
+    pub fn and_where(mut self, filter: Filter) -> Self {
+        self.filter = Some(match self.filter {
+            Some(existing) => existing.and(filter),
+            None => filter,
+        });
+        self
+    }
+
+    pub fn or_where(mut self, filter: Filter) -> Self {
+        self.filter = Some(match self.filter {
+            Some(existing) => existing.or(filter),
+            None => filter,
+        });
+        self
+    }
+
+    pub fn sort(mut self, field: impl Into<String>, order: SortOrder) -> Self {
+        self.sorts.push(SortSpec {
+            field: field.into(),
+            order,
+        });
+        self
+    }
+
+    pub fn offset(mut self, offset: usize) -> Self {
+        self.offset = offset;
+        self
+    }
+
+    pub fn limit(mut self, limit: usize) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    pub fn after_cursor(mut self, cursor_id: impl Into<String>) -> Self {
+        self.after_cursor = Some(cursor_id.into());
+        self
+    }
+
+    pub fn select<I, S>(mut self, fields: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.projection = Some(fields.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Execute the query against an in-memory slice of documents.
+    pub fn execute(&self, docs: &[Document]) -> Vec<Document> {
+        self.execute_page(docs).items
+    }
+
+    /// Execute the query and return a paginated result with cursor metadata.
+    pub fn execute_page(&self, docs: &[Document]) -> QueryPage {
+        let mut matched: Vec<Document> = docs
+            .iter()
+            .filter(|doc| self.matches(doc))
+            .cloned()
+            .collect();
+
+        if !self.sorts.is_empty() {
+            matched.sort_by(|a, b| compare_docs(a, b, &self.sorts));
+        }
+
+        if let Some(cursor) = &self.after_cursor {
+            if let Some(pos) = matched.iter().position(|d| d.id() == Some(cursor.as_str())) {
+                matched.drain(..=pos);
+            }
+        }
+
+        if self.offset > 0 {
+            if self.offset >= matched.len() {
+                matched.clear();
+            } else {
+                matched.drain(..self.offset);
+            }
+        }
+
+        let has_more = match self.limit {
+            Some(limit) if matched.len() > limit => {
+                matched.truncate(limit);
+                true
+            }
+            _ => false,
+        };
+
+        let next_cursor = if has_more {
+            matched.last().and_then(|d| d.id().map(str::to_string))
+        } else {
+            None
+        };
+
+        let items = match &self.projection {
+            Some(fields) => matched.iter().map(|d| project_doc(d, fields)).collect(),
+            None => matched,
+        };
+
+        QueryPage {
+            items,
+            next_cursor,
+            has_more,
+        }
+    }
+
+    /// Execute the query against a `Collection`, using `IndexManager` when applicable.
+    pub fn execute_with_collection(
+        &self,
+        collection: &Collection<'_>,
+        indexes: Option<&IndexManager>,
+    ) -> io::Result<Vec<Document>> {
+        let candidates = match (indexes, &self.filter) {
+            (Some(idx_mgr), Some(filter)) => {
+                if let Some(ids) = try_index_candidates(idx_mgr, filter) {
+                    let mut docs = Vec::with_capacity(ids.len());
+                    for id in ids {
+                        if let Some(doc) = collection.get(&id)? {
+                            docs.push(doc);
+                        }
+                    }
+                    docs
+                } else {
+                    collection.all()?
+                }
+            }
+            _ => collection.all()?,
+        };
+        Ok(self.execute(&candidates))
+    }
+
+    pub fn count(&self, docs: &[Document]) -> usize {
+        docs.iter().filter(|doc| self.matches(doc)).count()
+    }
+
+    pub fn sum(&self, docs: &[Document], field: &str) -> f64 {
+        docs.iter()
+            .filter(|doc| self.matches(doc))
+            .filter_map(|doc| resolve_field(doc, field).and_then(Value::as_f64))
+            .sum()
+    }
+
+    pub fn avg(&self, docs: &[Document], field: &str) -> Option<f64> {
+        let mut total = 0.0;
+        let mut count = 0usize;
+        for doc in docs.iter().filter(|doc| self.matches(doc)) {
+            if let Some(val) = resolve_field(doc, field).and_then(Value::as_f64) {
+                total += val;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            None
+        } else {
+            Some(total / count as f64)
+        }
+    }
+
+    pub fn min(&self, docs: &[Document], field: &str) -> Option<Value> {
+        docs.iter()
+            .filter(|doc| self.matches(doc))
+            .filter_map(|doc| resolve_field(doc, field).cloned())
+            .min_by(compare_values)
+    }
+
+    pub fn max(&self, docs: &[Document], field: &str) -> Option<Value> {
+        docs.iter()
+            .filter(|doc| self.matches(doc))
+            .filter_map(|doc| resolve_field(doc, field).cloned())
+            .max_by(compare_values)
+    }
+
+    fn matches(&self, doc: &Document) -> bool {
+        match &self.filter {
+            Some(filter) => eval_filter(filter, doc),
+            None => true,
+        }
+    }
+}
+
+fn try_index_candidates(indexes: &IndexManager, filter: &Filter) -> Option<Vec<String>> {
+    match filter {
+        Filter::Field { field, op } => {
+            let key = match op {
+                CompareOp::Eq(v)
+                | CompareOp::Gt(v)
+                | CompareOp::Gte(v)
+                | CompareOp::Lt(v)
+                | CompareOp::Lte(v) => IndexKey::from_value(v)?,
+                _ => return None,
+            };
+
+            let matching_idx = indexes
+                .list_indexes()
+                .into_iter()
+                .find(|def| def.fields.len() == 1 && def.fields[0] == *field)?;
+
+            match op {
+                CompareOp::Eq(_) => indexes.lookup(&matching_idx.name, &key).ok(),
+                CompareOp::Gt(_) if matching_idx.kind == IndexKind::BTree => {
+                    indexes.gt(&matching_idx.name, &key).ok()
+                }
+                CompareOp::Gte(_) if matching_idx.kind == IndexKind::BTree => {
+                    indexes.gte(&matching_idx.name, &key).ok()
+                }
+                CompareOp::Lt(_) if matching_idx.kind == IndexKind::BTree => {
+                    indexes.lt(&matching_idx.name, &key).ok()
+                }
+                CompareOp::Lte(_) if matching_idx.kind == IndexKind::BTree => {
+                    indexes.lte(&matching_idx.name, &key).ok()
+                }
+                _ => None,
+            }
+        }
+        Filter::And(branches) => {
+            for branch in branches {
+                if let Some(ids) = try_index_candidates(indexes, branch) {
+                    return Some(ids);
+                }
+            }
+            None
+        }
+        Filter::Or(_) | Filter::Not(_) => None,
+    }
+}
+
+fn eval_filter(filter: &Filter, doc: &Document) -> bool {
+    match filter {
+        Filter::Field { field, op } => eval_compare(resolve_field(doc, field), op),
+        Filter::And(filters) => filters.iter().all(|f| eval_filter(f, doc)),
+        Filter::Or(filters) => filters.iter().any(|f| eval_filter(f, doc)),
+        Filter::Not(inner) => !eval_filter(inner, doc),
+    }
+}
+
+fn eval_compare(field_val: Option<&Value>, op: &CompareOp) -> bool {
+    match op {
+        CompareOp::Eq(target) => field_val.is_some_and(|v| values_equal(v, target)),
+        CompareOp::Ne(target) => field_val.is_none_or(|v| !values_equal(v, target)),
+        CompareOp::Gt(target) => {
+            field_val.is_some_and(|v| compare_values(v, target) == Ordering::Greater)
+        }
+        CompareOp::Gte(target) => field_val.is_some_and(|v| {
+            matches!(compare_values(v, target), Ordering::Greater | Ordering::Equal)
+        }),
+        CompareOp::Lt(target) => {
+            field_val.is_some_and(|v| compare_values(v, target) == Ordering::Less)
+        }
+        CompareOp::Lte(target) => field_val.is_some_and(|v| {
+            matches!(compare_values(v, target), Ordering::Less | Ordering::Equal)
+        }),
+        CompareOp::In(list) => {
+            field_val.is_some_and(|v| list.iter().any(|item| values_equal(v, item)))
+        }
+        CompareOp::Contains(needle) => match (field_val, needle) {
+            (Some(Value::String(haystack)), Value::String(sub)) => haystack.contains(sub.as_str()),
+            (Some(Value::Array(items)), target) => items.iter().any(|item| values_equal(item, target)),
+            _ => false,
+        },
+    }
+}
+
+fn values_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Int(x), Value::Float(y)) => (*x as f64) == *y,
+        (Value::Float(x), Value::Int(y)) => *x == (*y as f64),
+        _ => a == b,
+    }
+}
+
+fn compare_docs(a: &Document, b: &Document, sorts: &[SortSpec]) -> Ordering {
+    for spec in sorts {
+        let va = resolve_field(a, &spec.field);
+        let vb = resolve_field(b, &spec.field);
+        let ord = match (va, vb) {
+            (Some(x), Some(y)) => compare_values(x, y),
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        };
+        if ord != Ordering::Equal {
+            return match spec.order {
+                SortOrder::Asc => ord,
+                SortOrder::Desc => ord.reverse(),
+            };
+        }
+    }
+    Ordering::Equal
+}
+
+fn compare_values(a: &Value, b: &Value) -> Ordering {
+    match (a, b) {
+        (Value::Null, Value::Null) => Ordering::Equal,
+        (Value::Null, _) => Ordering::Less,
+        (_, Value::Null) => Ordering::Greater,
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        (Value::Int(x), Value::Int(y)) => x.cmp(y),
+        (Value::Float(x), Value::Float(y)) => x.total_cmp(y),
+        (Value::Int(x), Value::Float(y)) => (*x as f64).total_cmp(y),
+        (Value::Float(x), Value::Int(y)) => x.total_cmp(&(*y as f64)),
+        (Value::String(x), Value::String(y)) => x.cmp(y),
+        _ => value_rank(a).cmp(&value_rank(b)),
+    }
+}
+
+fn value_rank(v: &Value) -> u8 {
+    match v {
+        Value::Null => 0,
+        Value::Bool(_) => 1,
+        Value::Int(_) | Value::Float(_) => 2,
+        Value::String(_) => 3,
+        Value::Array(_) => 4,
+        Value::Object(_) => 5,
+    }
+}
+
+fn resolve_field<'a>(doc: &'a Document, path: &str) -> Option<&'a Value> {
+    let mut parts = path.split('.');
+    let first = parts.next()?;
+    let mut current = doc.get(first)?;
+    for part in parts {
+        current = current.as_object()?.get(part)?;
+    }
+    Some(current)
+}
+
+fn project_doc(doc: &Document, fields: &[String]) -> Document {
+    let mut projected = Document::new();
+    for field in fields {
+        if let Some(val) = doc.get(field) {
+            projected.insert_field(field.clone(), val.clone());
+        }
+    }
+    projected
+}

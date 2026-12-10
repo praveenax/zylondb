@@ -34,11 +34,11 @@ This checklist tracks implemented capabilities and planned features across the Z
 - [x] Unique constraint enforcement (`IndexDefinition::unique`)
 
 ## 4. Query Engine (`crates/zylon-query`)
-- [ ] Fluent query builder AST (`where`, `and`, `or`, `not`)
-- [ ] Comparison operators (`eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `in`, `contains`)
-- [ ] Sorting (`sort` ascending/descending)
-- [ ] Pagination (`limit`, `offset`, cursor-based)
-- [ ] Projections (field selection) and aggregations (`count`, `sum`, `avg`)
+- [x] Fluent query builder AST (`Query`, `where_field`, `Filter::{And, Or, Not}`)
+- [x] Comparison operators (`eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `in_list`, `contains`)
+- [x] Sorting (`sort` ascending/descending, multi-field)
+- [x] Pagination (`limit`, `offset`, cursor-based `after_cursor` + `QueryPage`)
+- [x] Projections (`select`) and aggregations (`count`, `sum`, `avg`, `min`, `max`)
 
 ## 5. Node.js Native Bindings & TypeScript SDK (`crates/zylon-node`, `packages/zylondb`)
 - [ ] `napi-rs` bindings exposing async `open`, `close`, and collection operations

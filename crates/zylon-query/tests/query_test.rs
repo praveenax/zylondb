@@ -1,0 +1,183 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use zylon_index::{IndexDefinition, IndexManager};
+use zylon_query::{Filter, Query, SortOrder, where_field};
+use zylon_storage::{Database, Document, Value};
+
+static NEXT_DIR_ID: AtomicUsize = AtomicUsize::new(1);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let id = NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "zylondb-query-{name}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn sample_users() -> Vec<Document> {
+    vec![
+        Document::new()
+            .set("_id", "u1")
+            .set("name", "Alice")
+            .set("age", 28)
+            .set("city", "Chennai")
+            .set("tags", vec!["rust", "db"]),
+        Document::new()
+            .set("_id", "u2")
+            .set("name", "Bob")
+            .set("age", 34)
+            .set("city", "Bengaluru")
+            .set("tags", vec!["ts", "node"]),
+        Document::new()
+            .set("_id", "u3")
+            .set("name", "Charlie")
+            .set("age", 22)
+            .set("city", "Chennai")
+            .set("tags", vec!["rust", "cli"]),
+        Document::new()
+            .set("_id", "u4")
+            .set("name", "Diana")
+            .set("age", 28)
+            .set("city", "Mumbai")
+            .set("tags", vec!["go"]),
+    ]
+}
+
+#[test]
+fn evaluates_boolean_ast_and_comparison_operators() {
+    let docs = sample_users();
+
+    // (city == "Chennai" AND age >= 25) OR name == "Diana"
+    let query = Query::new()
+        .filter(
+            where_field("city")
+                .eq("Chennai")
+                .and(where_field("age").gte(25))
+                .or(where_field("name").eq("Diana")),
+        )
+        .sort("age", SortOrder::Asc)
+        .sort("name", SortOrder::Asc);
+
+    let results = query.execute(&docs);
+    let ids: Vec<&str> = results.iter().filter_map(Document::id).collect();
+    assert_eq!(ids, vec!["u1", "u4"]);
+
+    // NOT (city IN ["Bengaluru", "Mumbai"]) AND tags CONTAINS "rust" AND name CONTAINS "li"
+    let complex = Query::new()
+        .filter(Filter::negate(
+            where_field("city").in_list(["Bengaluru", "Mumbai"]),
+        ))
+        .and_where(where_field("tags").contains("rust"))
+        .and_where(where_field("name").contains("li"))
+        .and_where(where_field("age").ne(99))
+        .and_where(where_field("age").lt(30))
+        .and_where(where_field("age").lte(28))
+        .and_where(where_field("age").gt(20));
+
+    let matched = complex.execute(&docs);
+    assert_eq!(matched.len(), 2);
+}
+
+#[test]
+fn supports_sorting_pagination_cursors_projections_and_aggregations() {
+    let docs = sample_users();
+
+    // Offset + limit + projection.
+    let page1 = Query::new()
+        .sort("age", SortOrder::Asc)
+        .sort("name", SortOrder::Asc)
+        .limit(2)
+        .select(["name", "age"])
+        .execute_page(&docs);
+
+    assert!(page1.has_more);
+    assert_eq!(page1.items.len(), 2);
+    assert_eq!(
+        page1.items[0].get("name").and_then(Value::as_str),
+        Some("Charlie")
+    );
+    assert!(page1.items[0].get("city").is_none());
+
+    // Cursor-based pagination.
+    let first_page = Query::new()
+        .sort("age", SortOrder::Asc)
+        .sort("name", SortOrder::Asc)
+        .limit(2)
+        .execute_page(&docs);
+    assert!(first_page.has_more);
+    let cursor = first_page.next_cursor.unwrap();
+    assert_eq!(cursor, "u1");
+
+    let second_page = Query::new()
+        .sort("age", SortOrder::Asc)
+        .sort("name", SortOrder::Asc)
+        .after_cursor(cursor)
+        .limit(2)
+        .execute_page(&docs);
+    assert!(!second_page.has_more);
+    let second_ids: Vec<&str> = second_page.items.iter().filter_map(Document::id).collect();
+    assert_eq!(second_ids, vec!["u4", "u2"]);
+
+    // Offset beyond length returns empty.
+    let empty_offset = Query::new().offset(10).execute(&docs);
+    assert!(empty_offset.is_empty());
+
+    // Aggregations on filtered subset (city == "Chennai": ages 28, 22).
+    let chennai = Query::new().filter(where_field("city").eq("Chennai"));
+    assert_eq!(chennai.count(&docs), 2);
+    assert_eq!(chennai.sum(&docs, "age"), 50.0);
+    assert_eq!(chennai.avg(&docs, "age"), Some(25.0));
+    assert_eq!(chennai.min(&docs, "age"), Some(Value::Int(22)));
+    assert_eq!(chennai.max(&docs, "age"), Some(Value::Int(28)));
+}
+
+#[test]
+fn executes_queries_against_collection_with_index_acceleration() {
+    let dir = TempDir::new("collection-exec");
+    let mut db = Database::open(dir.path()).unwrap();
+    let docs = sample_users();
+
+    let mut indexes = IndexManager::new();
+    indexes
+        .create_index(IndexDefinition::btree("idx_age", vec!["age".into()]), &[])
+        .unwrap();
+
+    {
+        let mut users = db.collection("users").unwrap();
+        for doc in &docs {
+            let saved = users.insert(doc.clone()).unwrap();
+            indexes.on_insert(&saved).unwrap();
+        }
+
+        let query = Query::new()
+            .filter(where_field("age").gte(28))
+            .and_where(where_field("city").eq("Chennai"))
+            .sort("age", SortOrder::Desc);
+
+        let results = query
+            .execute_with_collection(&users, Some(&indexes))
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id(), Some("u1"));
+    }
+}
