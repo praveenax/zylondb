@@ -13,8 +13,10 @@ mod tests {
     }
 }
 
+pub mod segmented;
 pub mod storage;
 
+pub use segmented::{SegmentedConfig, SegmentedStorageEngine};
 pub use storage::{
     BackupStats, CompactionStats, Snapshot, StorageEngine, StorageStats, SyncPolicy, WriteBatch,
 };

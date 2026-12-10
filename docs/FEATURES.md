@@ -19,9 +19,7 @@ This checklist tracks implemented capabilities and planned features across the Z
 - [x] Configurable sync policy (`SyncPolicy::Always`, `SyncPolicy::Batch`, `SyncPolicy::Periodic`, `SyncPolicy::Never`) with explicit `sync()`
 - [x] Key-value TTL / automatic record expiration (`put_with_ttl`, `WriteBatch::put_with_ttl`, `ttl`, `purge_expired`)
 - [x] Snapshots & point-in-time backup export (`snapshot`, `Snapshot::export_to`, `export_backup`)
-
-### Planned
-- [ ] Multi-file segmented WAL with background compaction
+- [x] Multi-file segmented WAL with background compaction (`SegmentedStorageEngine`, `SegmentedConfig`, `start_background_compaction`, `wait_for_compaction`)
 
 ## 2. Disk & Document Engine (`crates/zylon-storage`)
 - [ ] Collection abstraction (namespaced document storage)

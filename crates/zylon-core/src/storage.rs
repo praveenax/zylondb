@@ -6,14 +6,14 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const MAX_RECORD_SIZE: usize = 16 * 1024 * 1024;
-const FILE_MAGIC: &[u8; 8] = b"ZYLONDB\0";
-const FILE_VERSION: u32 = 1;
-const FILE_HEADER_SIZE: u64 = 12;
-const RECORD_HEADER_SIZE: u64 = 8;
-const OP_PUT: u8 = 1;
-const OP_DELETE: u8 = 2;
-const OP_PUT_TTL: u8 = 3;
+pub(crate) const MAX_RECORD_SIZE: usize = 16 * 1024 * 1024;
+pub(crate) const FILE_MAGIC: &[u8; 8] = b"ZYLONDB\0";
+pub(crate) const FILE_VERSION: u32 = 1;
+pub(crate) const FILE_HEADER_SIZE: u64 = 12;
+pub(crate) const RECORD_HEADER_SIZE: u64 = 8;
+pub(crate) const OP_PUT: u8 = 1;
+pub(crate) const OP_DELETE: u8 = 2;
+pub(crate) const OP_PUT_TTL: u8 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SyncPolicy {
@@ -130,7 +130,7 @@ impl Snapshot {
 }
 
 #[derive(Debug, Clone)]
-enum BatchOp {
+pub(crate) enum BatchOp {
     Put {
         key: String,
         value: String,
@@ -143,7 +143,7 @@ enum BatchOp {
 
 #[derive(Debug, Default, Clone)]
 pub struct WriteBatch {
-    ops: Vec<BatchOp>,
+    pub(crate) ops: Vec<BatchOp>,
 }
 
 impl WriteBatch {
@@ -618,7 +618,7 @@ impl StorageEngine {
     }
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -626,7 +626,7 @@ fn now_ms() -> u64 {
         .min(u64::MAX as u128) as u64
 }
 
-fn compute_expires_at_ms(ttl: Duration) -> io::Result<u64> {
+pub(crate) fn compute_expires_at_ms(ttl: Duration) -> io::Result<u64> {
     let ttl_ms = u64::try_from(ttl.as_millis())
         .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "TTL duration overflow"))?;
     now_ms()
@@ -634,7 +634,7 @@ fn compute_expires_at_ms(ttl: Duration) -> io::Result<u64> {
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "TTL timestamp overflow"))
 }
 
-fn is_expired(expires_at_ms: Option<u64>, now: u64) -> bool {
+pub(crate) fn is_expired(expires_at_ms: Option<u64>, now: u64) -> bool {
     matches!(expires_at_ms, Some(exp) if now >= exp)
 }
 
@@ -697,7 +697,7 @@ fn write_snapshot_file<'a>(
     Ok((new_index, bytes_written))
 }
 
-fn encode_record(
+pub(crate) fn encode_record(
     operation: u8,
     key: &[u8],
     value: &[u8],
@@ -741,7 +741,11 @@ fn encode_record(
     Ok(record)
 }
 
-fn read_record_value(file: &mut File, offset: u64, expected_key: &[u8]) -> io::Result<String> {
+pub(crate) fn read_record_value(
+    file: &mut File,
+    offset: u64,
+    expected_key: &[u8],
+) -> io::Result<String> {
     file.seek(SeekFrom::Start(offset))?;
 
     let mut header = [0u8; RECORD_HEADER_SIZE as usize];
@@ -801,7 +805,7 @@ fn read_record_value(file: &mut File, offset: u64, expected_key: &[u8]) -> io::R
         .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
 }
 
-fn lock_exclusive(file: &File) -> io::Result<()> {
+pub(crate) fn lock_exclusive(file: &File) -> io::Result<()> {
     match file.try_lock() {
         Ok(()) => Ok(()),
         Err(TryLockError::WouldBlock) => Err(io::Error::new(
@@ -812,22 +816,34 @@ fn lock_exclusive(file: &File) -> io::Result<()> {
     }
 }
 
-fn recover(file: &mut File) -> io::Result<HashMap<Vec<u8>, IndexEntry>> {
+pub(crate) fn scan_records<F>(
+    file: &mut File,
+    allow_torn_tail: bool,
+    mut on_record: F,
+) -> io::Result<()>
+where
+    F: FnMut(u8, Vec<u8>, u64, u64, Option<u64>) -> io::Result<()>,
+{
     let file_len = file.seek(SeekFrom::End(0))?;
-    let mut index = HashMap::new();
     let mut offset = FILE_HEADER_SIZE;
 
     while offset < file_len {
         let remaining = file_len - offset;
         if remaining < RECORD_HEADER_SIZE {
-            discard_torn_tail(file, offset)?;
-            break;
+            if allow_torn_tail {
+                discard_torn_tail(file, offset)?;
+                break;
+            }
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "Truncated record header in sealed segment",
+            ));
         }
 
         file.seek(SeekFrom::Start(offset))?;
         let mut header = [0u8; RECORD_HEADER_SIZE as usize];
         if let Err(error) = file.read_exact(&mut header) {
-            if error.kind() == ErrorKind::UnexpectedEof {
+            if error.kind() == ErrorKind::UnexpectedEof && allow_torn_tail {
                 discard_torn_tail(file, offset)?;
                 break;
             }
@@ -840,15 +856,18 @@ fn recover(file: &mut File) -> io::Result<HashMap<Vec<u8>, IndexEntry>> {
             .checked_add(RECORD_HEADER_SIZE)
             .and_then(|end| end.checked_add(size))
         else {
-            discard_torn_tail(file, offset)?;
-            break;
+            if allow_torn_tail {
+                discard_torn_tail(file, offset)?;
+                break;
+            }
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "Record offset overflow",
+            ));
         };
 
-        // A header written by a crash can claim a length that runs past EOF.
-        // An illegal length that still sits inside the file is corruption:
-        // later records may follow it, so the tail stays on disk.
         if size < 9 || size > MAX_RECORD_SIZE as u64 {
-            if record_end > file_len {
+            if record_end > file_len && allow_torn_tail {
                 discard_torn_tail(file, offset)?;
                 break;
             }
@@ -859,13 +878,19 @@ fn recover(file: &mut File) -> io::Result<HashMap<Vec<u8>, IndexEntry>> {
         }
 
         if record_end > file_len {
-            discard_torn_tail(file, offset)?;
-            break;
+            if allow_torn_tail {
+                discard_torn_tail(file, offset)?;
+                break;
+            }
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "Truncated record body",
+            ));
         }
 
         let mut payload = vec![0u8; size as usize];
         if let Err(error) = file.read_exact(&mut payload) {
-            if error.kind() == ErrorKind::UnexpectedEof {
+            if error.kind() == ErrorKind::UnexpectedEof && allow_torn_tail {
                 discard_torn_tail(file, offset)?;
                 break;
             }
@@ -873,7 +898,7 @@ fn recover(file: &mut File) -> io::Result<HashMap<Vec<u8>, IndexEntry>> {
         }
 
         if crc32fast::hash(&payload) != checksum {
-            if record_end == file_len {
+            if record_end == file_len && allow_torn_tail {
                 discard_torn_tail(file, offset)?;
                 break;
             }
@@ -883,16 +908,74 @@ fn recover(file: &mut File) -> io::Result<HashMap<Vec<u8>, IndexEntry>> {
             ));
         }
 
+        let operation = payload[0];
+        let key_len = u32::from_le_bytes(payload[1..5].try_into().unwrap()) as usize;
+        let value_len = u32::from_le_bytes(payload[5..9].try_into().unwrap()) as usize;
+
+        let (meta_len, expires_at_ms) = match operation {
+            OP_PUT | OP_DELETE => (9usize, None),
+            OP_PUT_TTL => {
+                if payload.len() < 17 {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "Invalid TTL record layout",
+                    ));
+                }
+                let exp = u64::from_le_bytes(payload[9..17].try_into().unwrap());
+                (17usize, Some(exp))
+            }
+            _ => {
+                return Err(io::Error::new(ErrorKind::InvalidData, "Invalid operation"));
+            }
+        };
+
+        if key_len == 0 || key_len.checked_add(value_len) != Some(payload.len() - meta_len) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "Invalid record layout",
+            ));
+        }
+        if operation == OP_DELETE && value_len != 0 {
+            return Err(io::Error::new(ErrorKind::InvalidData, "Invalid operation"));
+        }
+
+        let key = payload[meta_len..meta_len + key_len].to_vec();
         let record_size = RECORD_HEADER_SIZE + size;
-        apply_record(&mut index, &payload, offset, record_size)?;
+        on_record(operation, key, offset, record_size, expires_at_ms)?;
         offset = record_end;
     }
 
     file.seek(SeekFrom::End(0))?;
+    Ok(())
+}
+
+fn recover(file: &mut File) -> io::Result<HashMap<Vec<u8>, IndexEntry>> {
+    let mut index = HashMap::new();
+    scan_records(file, true, |operation, key, offset, record_size, expires_at_ms| {
+        match operation {
+            OP_PUT | OP_PUT_TTL => {
+                index.insert(
+                    key,
+                    IndexEntry {
+                        offset,
+                        record_size,
+                        expires_at_ms,
+                    },
+                );
+            }
+            OP_DELETE => {
+                index.remove(&key);
+            }
+            _ => {
+                return Err(io::Error::new(ErrorKind::InvalidData, "Invalid operation"));
+            }
+        }
+        Ok(())
+    })?;
     Ok(index)
 }
 
-fn initialize_or_validate_header(file: &mut File) -> io::Result<()> {
+pub(crate) fn initialize_or_validate_header(file: &mut File) -> io::Result<()> {
     let file_len = file.metadata()?.len();
     if file_len == 0 {
         file.seek(SeekFrom::Start(0))?;
@@ -932,69 +1015,4 @@ fn initialize_or_validate_header(file: &mut File) -> io::Result<()> {
 fn discard_torn_tail(file: &File, len: u64) -> io::Result<()> {
     file.set_len(len)?;
     file.sync_all()
-}
-
-fn apply_record(
-    index: &mut HashMap<Vec<u8>, IndexEntry>,
-    payload: &[u8],
-    offset: u64,
-    record_size: u64,
-) -> io::Result<()> {
-    if payload.len() < 9 {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            "Invalid record layout",
-        ));
-    }
-
-    let operation = payload[0];
-    let key_len = u32::from_le_bytes(payload[1..5].try_into().unwrap()) as usize;
-    let value_len = u32::from_le_bytes(payload[5..9].try_into().unwrap()) as usize;
-
-    let (meta_len, expires_at_ms) = match operation {
-        OP_PUT | OP_DELETE => (9usize, None),
-        OP_PUT_TTL => {
-            if payload.len() < 17 {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidData,
-                    "Invalid TTL record layout",
-                ));
-            }
-            let exp = u64::from_le_bytes(payload[9..17].try_into().unwrap());
-            (17usize, Some(exp))
-        }
-        _ => {
-            return Err(io::Error::new(ErrorKind::InvalidData, "Invalid operation"));
-        }
-    };
-
-    if key_len == 0 || key_len.checked_add(value_len) != Some(payload.len() - meta_len) {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            "Invalid record layout",
-        ));
-    }
-
-    let key = payload[meta_len..meta_len + key_len].to_vec();
-
-    match operation {
-        OP_PUT | OP_PUT_TTL => {
-            index.insert(
-                key,
-                IndexEntry {
-                    offset,
-                    record_size,
-                    expires_at_ms,
-                },
-            );
-        }
-        OP_DELETE if value_len == 0 => {
-            index.remove(&key);
-        }
-        _ => {
-            return Err(io::Error::new(ErrorKind::InvalidData, "Invalid operation"));
-        }
-    }
-
-    Ok(())
 }
