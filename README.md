@@ -95,6 +95,58 @@ ZylonDB is organized as a Rust Cargo workspace paired with Node.js / TypeScript 
   - `zylondb-mcp` — MCP server for AI agents
   - `zylondb-gui` — Windows GUI desktop application
 
+### Architecture Flow
+
+```mermaid
+flowchart LR
+    subgraph Clients[Applications and tools]
+        App[Node.js app]
+        CLI[CLI / REPL]
+        MCP[MCP server]
+        GUI[GUI server]
+    end
+
+    subgraph JS[TypeScript layer]
+        SDK[ZylonDB SDK<br/>Collection API and QueryBuilder]
+        Loader[Native addon loader]
+    end
+
+    subgraph Native[Rust native layer]
+        NAPI[Node-API bindings]
+        Bridge[NativeEngine bridge<br/>operation dispatch and error mapping]
+        Docs[zylon-storage<br/>Database, Collection, Document, ULID, schema]
+        Query[zylon-query<br/>filters, sorting, pagination, projections]
+        Index[zylon-index<br/>B-Tree, Hash, compound indexes]
+        Core[zylon-core<br/>segmented WAL, recovery, sync, compaction]
+    end
+
+    Disk[(Database files<br/>segments and checksummed records)]
+
+    App --> SDK
+    CLI --> SDK
+    MCP --> SDK
+    GUI --> SDK
+    SDK --> Loader -->|JSON operation and payload| NAPI
+    NAPI --> Bridge
+    Bridge -->|CRUD, stats, compaction| Docs
+    Bridge -->|query request| Query
+    Query -->|select candidates / accelerate filters| Index
+    Query -->|read collection documents| Docs
+    Docs -->|namespaced keys and serialized documents| Core
+    Core <--> Disk
+    Disk -->|open and recover WAL| Core
+    Core --> Docs --> Bridge
+    Query --> Bridge
+    Bridge -->|JSON result or structured error| NAPI
+    NAPI --> Loader --> SDK
+    SDK -->|result / mapped error| App
+    SDK -->|result / mapped error| CLI
+    SDK -->|result / mapped error| MCP
+    SDK -->|result / mapped error| GUI
+```
+
+The CLI, MCP server, and GUI use the same SDK path as Node.js applications. Indexes accelerate query execution, while document data is stored by the core engine in the database files.
+
 ## Getting Started & Running Tests
 
 Requires **Rust** (Cargo) and **Node.js 22+**.
