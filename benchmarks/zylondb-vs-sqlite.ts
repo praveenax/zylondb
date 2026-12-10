@@ -30,7 +30,7 @@ async function measure(name: string, count: number, operation: Operation): Promi
   );
 }
 
-async function runZylon(dir: string, users: User[], queryCount: number): Promise<number> {
+async function runZylon(dir: string, users: User[], queryCount: number, hotReadCount: number): Promise<number> {
   const db = await ZylonDB.open(dir, { syncPolicy: "always" });
   const collection = db.collection<User>("users");
   await collection.createIndex({ name: "idx_age", fields: ["age"], kind: "btree" });
@@ -45,6 +45,12 @@ async function runZylon(dir: string, users: User[], queryCount: number): Promise
     await collection.get(ids[i]);
   });
 
+  const hotIds = ids.slice(0, Math.min(64, ids.length));
+  for (const id of hotIds) await collection.get(id);
+  await measure("get (hot set 64)", hotReadCount, async (i) => {
+    await collection.get(hotIds[i % hotIds.length]);
+  });
+
   let queryResultCount = 0;
   await measure("indexed range query (limit 10)", queryCount, async () => {
     const rows = await collection.where("age").gte(40).sort("age", "desc").limit(10).get();
@@ -56,7 +62,7 @@ async function runZylon(dir: string, users: User[], queryCount: number): Promise
   return count + queryResultCount;
 }
 
-function runSqlite(path: string, users: User[], queryCount: number): number {
+function runSqlite(path: string, users: User[], queryCount: number, hotReadCount: number): number {
   const db = new DatabaseSync(path);
   db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");
   db.exec("CREATE TABLE users (id TEXT PRIMARY KEY, doc TEXT NOT NULL);");
@@ -89,6 +95,18 @@ function runSqlite(path: string, users: User[], queryCount: number): number {
   }
   report("get (point lookup)", getLatencies, performance.now() - started);
 
+  const hotIds = users.slice(0, Math.min(64, users.length)).map((user) => user._id);
+  for (const id of hotIds) get.get(id);
+  const hotReadLatencies: number[] = [];
+  started = performance.now();
+  for (let i = 0; i < hotReadCount; i++) {
+    const opStarted = performance.now();
+    const row = get.get(hotIds[i % hotIds.length]) as { doc: string } | undefined;
+    if (row) JSON.parse(row.doc);
+    hotReadLatencies.push(performance.now() - opStarted);
+  }
+  report("get (hot set 64)", hotReadLatencies, performance.now() - started);
+
   const queryLatencies: number[] = [];
   let queryResultCount = 0;
   started = performance.now();
@@ -118,6 +136,7 @@ function report(name: string, latencies: number[], totalMs: number): void {
 async function main(): Promise<void> {
   const count = Math.max(100, Number(process.env.BENCH_COUNT ?? 1000));
   const queryCount = Math.min(100, count);
+  const hotReadCount = Math.max(20_000, count * 20);
   const users: User[] = Array.from({ length: count }, (_, i) => ({
     _id: `bench-${String(i).padStart(8, "0")}`,
     name: `User-${i}`,
@@ -130,15 +149,15 @@ async function main(): Promise<void> {
 
   try {
     const sqliteFirst = process.env.BENCH_ORDER === "sqlite-first";
-    console.log(`Node ${process.version} | ${count} documents | ${queryCount} range queries | ${sqliteFirst ? "SQLite first" : "ZylonDB first"}`);
+    console.log(`Node ${process.version} | ${count} documents | ${queryCount} range queries | ${hotReadCount} repeated reads | ${sqliteFirst ? "SQLite first" : "ZylonDB first"}`);
     let zylonCount: number;
     let sqliteCount: number;
     if (sqliteFirst) {
-      sqliteCount = runSqlite(join(dirs.sqlite, "bench.sqlite"), users, queryCount);
-      zylonCount = await runZylon(dirs.zylon, [...users], queryCount);
+      sqliteCount = runSqlite(join(dirs.sqlite, "bench.sqlite"), users, queryCount, hotReadCount);
+      zylonCount = await runZylon(dirs.zylon, [...users], queryCount, hotReadCount);
     } else {
-      zylonCount = await runZylon(dirs.zylon, [...users], queryCount);
-      sqliteCount = runSqlite(join(dirs.sqlite, "bench.sqlite"), users, queryCount);
+      zylonCount = await runZylon(dirs.zylon, [...users], queryCount, hotReadCount);
+      sqliteCount = runSqlite(join(dirs.sqlite, "bench.sqlite"), users, queryCount, hotReadCount);
     }
     if (zylonCount !== sqliteCount) {
       throw new Error(`Result-count mismatch: ZylonDB=${zylonCount}, SQLite=${sqliteCount}`);
