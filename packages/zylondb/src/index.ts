@@ -1,0 +1,119 @@
+import { ZylonError, type ZylonErrorCode } from "./errors.ts";
+import { nativeClose, nativeDispatch, nativeOpen } from "./native.ts";
+import { FieldFilterBuilder, QueryBuilder, type SortOrder } from "./query.ts";
+
+export { ZylonError, QueryBuilder, FieldFilterBuilder };
+export type { ZylonErrorCode, SortOrder };
+
+export type DocumentRecord = Record<string, unknown> & { _id?: string };
+
+export interface IndexOptions {
+  name: string;
+  fields: string[];
+  kind?: "btree" | "hash";
+  unique?: boolean;
+}
+
+export interface CompactionStats {
+  recordsKept: number;
+  bytesBefore: number;
+  bytesAfter: number;
+}
+
+export class Collection<T extends DocumentRecord = DocumentRecord> {
+  private readonly handle: number;
+  readonly name: string;
+
+  constructor(handle: number, name: string) {
+    this.handle = handle;
+    this.name = name;
+  }
+
+  async insert(doc: T): Promise<T & { _id: string }> {
+    return nativeDispatch<T & { _id: string }>(this.handle, "insert", {
+      collection: this.name,
+      doc,
+    });
+  }
+
+  async upsert(doc: T): Promise<T & { _id: string }> {
+    return nativeDispatch<T & { _id: string }>(this.handle, "upsert", {
+      collection: this.name,
+      doc,
+    });
+  }
+
+  async get(id: string): Promise<(T & { _id: string }) | null> {
+    return nativeDispatch<(T & { _id: string }) | null>(this.handle, "get", {
+      collection: this.name,
+      id,
+    });
+  }
+
+  async delete(id: string): Promise<boolean> {
+    return nativeDispatch<boolean>(this.handle, "delete", {
+      collection: this.name,
+      id,
+    });
+  }
+
+  async count(): Promise<number> {
+    return nativeDispatch<number>(this.handle, "count", {
+      collection: this.name,
+    });
+  }
+
+  async createIndex(options: IndexOptions): Promise<void> {
+    nativeDispatch<boolean>(this.handle, "createIndex", {
+      collection: this.name,
+      name: options.name,
+      fields: options.fields,
+      kind: options.kind ?? "btree",
+      unique: options.unique ?? false,
+    });
+  }
+
+  where(field: string): FieldFilterBuilder<T & { _id: string }> {
+    return new QueryBuilder<T & { _id: string }>(this.handle, this.name).where(
+      field
+    );
+  }
+
+  query(): QueryBuilder<T & { _id: string }> {
+    return new QueryBuilder<T & { _id: string }>(this.handle, this.name);
+  }
+}
+
+export class ZylonDB {
+  private readonly handle: number;
+  private closed = false;
+
+  private constructor(handle: number) {
+    this.handle = handle;
+  }
+
+  static async open(path: string): Promise<ZylonDB> {
+    const handle = nativeOpen(path);
+    return new ZylonDB(handle);
+  }
+
+  collection<T extends DocumentRecord = DocumentRecord>(
+    name: string
+  ): Collection<T> {
+    if (this.closed) {
+      throw new ZylonError("CLOSED", "Database is closed");
+    }
+    return new Collection<T>(this.handle, name);
+  }
+
+  async compact(): Promise<CompactionStats> {
+    return nativeDispatch<CompactionStats>(this.handle, "compact", {});
+  }
+
+  async close(): Promise<void> {
+    if (!this.closed) {
+      nativeClose(this.handle);
+      this.closed = true;
+    }
+  }
+}

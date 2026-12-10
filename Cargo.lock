@@ -32,6 +32,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "zylon-node"
+version = "0.1.0"
+dependencies = [
+ "zylon-core",
+ "zylon-index",
+ "zylon-query",
+ "zylon-storage",
+]
+
+[[package]]
 name = "zylon-query"
 version = "0.1.0"
 dependencies = [

@@ -5,3 +5,12 @@ edition = "2021"
 license = "MIT"
 description = "N-API bindings"
 publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+zylon-core = { path = "../zylon-core" }
+zylon-storage = { path = "../zylon-storage" }
+zylon-index = { path = "../zylon-index" }
+zylon-query = { path = "../zylon-query" }

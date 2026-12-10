@@ -1,0 +1,395 @@
+use std::{
+    collections::HashMap,
+    io::{self, ErrorKind},
+};
+
+use zylon_index::{IndexDefinition, IndexError, IndexManager};
+use zylon_query::{Filter, Query, SortOrder, where_field};
+use zylon_storage::{Database, Document, Value};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl BridgeError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn from_io(err: &io::Error) -> Self {
+        let code = match err.kind() {
+            ErrorKind::WouldBlock => "LOCKED",
+            ErrorKind::NotFound => "NOT_FOUND",
+            ErrorKind::AlreadyExists => "ALREADY_EXISTS",
+            ErrorKind::InvalidInput => "INVALID_INPUT",
+            ErrorKind::InvalidData => "CORRUPT_DATA",
+            _ => "IO_ERROR",
+        };
+        Self::new(code, err.to_string())
+    }
+
+    pub fn from_index(err: &IndexError) -> Self {
+        let code = match err {
+            IndexError::UniqueViolation { .. } => "UNIQUE_VIOLATION",
+            IndexError::IndexAlreadyExists(_) => "ALREADY_EXISTS",
+            IndexError::IndexNotFound(_) => "NOT_FOUND",
+            IndexError::UnsupportedRangeQuery(_) | IndexError::InvalidDefinition(_) => {
+                "INVALID_INPUT"
+            }
+        };
+        Self::new(code, err.to_string())
+    }
+}
+
+pub struct NativeEngine {
+    db: Option<Database>,
+    indexes: HashMap<String, IndexManager>,
+}
+
+impl NativeEngine {
+    pub fn open(path: &str) -> Result<Self, BridgeError> {
+        let db = Database::open(path).map_err(|e| BridgeError::from_io(&e))?;
+        Ok(Self {
+            db: Some(db),
+            indexes: HashMap::new(),
+        })
+    }
+
+    pub fn close(&mut self) -> Result<(), BridgeError> {
+        if let Some(mut db) = self.db.take() {
+            db.sync().map_err(|e| BridgeError::from_io(&e))?;
+        }
+        Ok(())
+    }
+
+    fn db_mut(&mut self) -> Result<&mut Database, BridgeError> {
+        self.db
+            .as_mut()
+            .ok_or_else(|| BridgeError::new("CLOSED", "Database is closed"))
+    }
+
+    pub fn dispatch(&mut self, op: &str, payload_json: &str) -> Result<String, BridgeError> {
+        let payload = Value::from_json(payload_json)
+            .map_err(|e| BridgeError::new("INVALID_INPUT", e.to_string()))?;
+
+        match op {
+            "insert" => self.op_insert(&payload),
+            "upsert" => self.op_upsert(&payload),
+            "get" => self.op_get(&payload),
+            "delete" => self.op_delete(&payload),
+            "count" => self.op_count(&payload),
+            "createIndex" => self.op_create_index(&payload),
+            "query" => self.op_query(&payload),
+            "compact" => self.op_compact(),
+            _ => Err(BridgeError::new(
+                "INVALID_INPUT",
+                format!("Unknown operation '{op}'"),
+            )),
+        }
+    }
+
+    fn op_insert(&mut self, payload: &Value) -> Result<String, BridgeError> {
+        let col_name = req_str(payload, "collection")?;
+        let doc = req_doc(payload, "doc")?;
+
+        let db = self.db.as_mut().ok_or_else(|| BridgeError::new("CLOSED", "Database is closed"))?;
+        let mut col = db.collection(col_name).map_err(|e| BridgeError::from_io(&e))?;
+        let saved = col.insert(doc).map_err(|e| BridgeError::from_io(&e))?;
+
+        if let Some(idx_mgr) = self.indexes.get_mut(col_name) {
+            if let Err(err) = idx_mgr.on_insert(&saved) {
+                if let Some(id) = saved.id() {
+                    let _ = col.delete(id);
+                }
+                return Err(BridgeError::from_index(&err));
+            }
+        }
+        Ok(saved.to_json())
+    }
+
+    fn op_upsert(&mut self, payload: &Value) -> Result<String, BridgeError> {
+        let col_name = req_str(payload, "collection")?;
+        let doc = req_doc(payload, "doc")?;
+
+        let db = self.db.as_mut().ok_or_else(|| BridgeError::new("CLOSED", "Database is closed"))?;
+        let mut col = db.collection(col_name).map_err(|e| BridgeError::from_io(&e))?;
+        let old_doc = match doc.id() {
+            Some(id) => col.get(id).map_err(|e| BridgeError::from_io(&e))?,
+            None => None,
+        };
+        let saved = col.upsert(doc).map_err(|e| BridgeError::from_io(&e))?;
+
+        if let Some(idx_mgr) = self.indexes.get_mut(col_name) {
+            let res = match old_doc {
+                Some(old) => idx_mgr.on_update(&old, &saved),
+                None => idx_mgr.on_insert(&saved),
+            };
+            if let Err(err) = res {
+                return Err(BridgeError::from_index(&err));
+            }
+        }
+        Ok(saved.to_json())
+    }
+
+    fn op_get(&mut self, payload: &Value) -> Result<String, BridgeError> {
+        let col_name = req_str(payload, "collection")?;
+        let id = req_str(payload, "id")?;
+        let db = self.db_mut()?;
+        let col = db.collection(col_name).map_err(|e| BridgeError::from_io(&e))?;
+        match col.get(id).map_err(|e| BridgeError::from_io(&e))? {
+            Some(doc) => Ok(doc.to_json()),
+            None => Ok("null".to_string()),
+        }
+    }
+
+    fn op_delete(&mut self, payload: &Value) -> Result<String, BridgeError> {
+        let col_name = req_str(payload, "collection")?;
+        let id = req_str(payload, "id")?;
+
+        let db = self.db.as_mut().ok_or_else(|| BridgeError::new("CLOSED", "Database is closed"))?;
+        let mut col = db.collection(col_name).map_err(|e| BridgeError::from_io(&e))?;
+        let old_doc = col.get(id).map_err(|e| BridgeError::from_io(&e))?;
+        let deleted = col.delete(id).map_err(|e| BridgeError::from_io(&e))?;
+
+        if deleted {
+            if let (Some(old), Some(idx_mgr)) = (old_doc, self.indexes.get_mut(col_name)) {
+                idx_mgr.on_delete(&old);
+            }
+        }
+        Ok(if deleted { "true" } else { "false" }.to_string())
+    }
+
+    fn op_count(&mut self, payload: &Value) -> Result<String, BridgeError> {
+        let col_name = req_str(payload, "collection")?;
+        let db = self.db_mut()?;
+        let col = db.collection(col_name).map_err(|e| BridgeError::from_io(&e))?;
+        Ok(col.count().to_string())
+    }
+
+    fn op_create_index(&mut self, payload: &Value) -> Result<String, BridgeError> {
+        let col_name = req_str(payload, "collection")?;
+        let name = req_str(payload, "name")?;
+        let kind_str = opt_str(payload, "kind").unwrap_or("btree");
+        let unique = payload
+            .as_object()
+            .and_then(|m| m.get("unique"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let fields_arr = payload
+            .as_object()
+            .and_then(|m| m.get("fields"))
+            .and_then(Value::as_array)
+            .ok_or_else(|| BridgeError::new("INVALID_INPUT", "Missing 'fields' array"))?;
+        let mut fields = Vec::with_capacity(fields_arr.len());
+        for item in fields_arr {
+            let s = item
+                .as_str()
+                .ok_or_else(|| BridgeError::new("INVALID_INPUT", "Index field must be string"))?;
+            fields.push(s.to_string());
+        }
+
+        let def = match kind_str {
+            "btree" => IndexDefinition::btree(name, fields),
+            "hash" => IndexDefinition::hash(name, fields),
+            _ => {
+                return Err(BridgeError::new(
+                    "INVALID_INPUT",
+                    format!("Unknown index kind '{kind_str}'"),
+                ))
+            }
+        }
+        .unique(unique);
+
+        let db = self.db.as_mut().ok_or_else(|| BridgeError::new("CLOSED", "Database is closed"))?;
+        let col = db.collection(col_name).map_err(|e| BridgeError::from_io(&e))?;
+        let existing = col.all().map_err(|e| BridgeError::from_io(&e))?;
+
+        let idx_mgr = self.indexes.entry(col_name.to_string()).or_default();
+        idx_mgr
+            .create_index(def, &existing)
+            .map_err(|e| BridgeError::from_index(&e))?;
+        Ok("true".to_string())
+    }
+
+    fn op_query(&mut self, payload: &Value) -> Result<String, BridgeError> {
+        let col_name = req_str(payload, "collection")?;
+        let spec = payload
+            .as_object()
+            .and_then(|m| m.get("spec"))
+            .ok_or_else(|| BridgeError::new("INVALID_INPUT", "Missing 'spec' object"))?;
+        let query = parse_query(spec)?;
+
+        let idx_mgr = self.indexes.get(col_name);
+        let db = self.db.as_mut().ok_or_else(|| BridgeError::new("CLOSED", "Database is closed"))?;
+        let col = db.collection(col_name).map_err(|e| BridgeError::from_io(&e))?;
+        let docs = query
+            .execute_with_collection(&col, idx_mgr)
+            .map_err(|e| BridgeError::from_io(&e))?;
+
+        let values: Vec<Value> = docs.into_iter().map(Value::from).collect();
+        Ok(Value::Array(values).to_json())
+    }
+
+    fn op_compact(&mut self) -> Result<String, BridgeError> {
+        let db = self.db_mut()?;
+        let stats = db.compact().map_err(|e| BridgeError::from_io(&e))?;
+        Ok(format!(
+            "{{\"recordsKept\":{},\"bytesBefore\":{},\"bytesAfter\":{}}}",
+            stats.records_kept, stats.bytes_before, stats.bytes_after
+        ))
+    }
+}
+
+fn req_str<'a>(obj: &'a Value, key: &str) -> Result<&'a str, BridgeError> {
+    obj.as_object()
+        .and_then(|m| m.get(key))
+        .and_then(Value::as_str)
+        .ok_or_else(|| BridgeError::new("INVALID_INPUT", format!("Missing string field '{key}'")))
+}
+
+fn opt_str<'a>(obj: &'a Value, key: &str) -> Option<&'a str> {
+    obj.as_object()
+        .and_then(|m| m.get(key))
+        .and_then(Value::as_str)
+}
+
+fn req_doc(obj: &Value, key: &str) -> Result<Document, BridgeError> {
+    let val = obj
+        .as_object()
+        .and_then(|m| m.get(key))
+        .ok_or_else(|| BridgeError::new("INVALID_INPUT", format!("Missing object field '{key}'")))?;
+    let json = val.to_json();
+    Document::from_json(&json).map_err(|e| BridgeError::new("INVALID_INPUT", e.to_string()))
+}
+
+fn parse_query(spec: &Value) -> Result<Query, BridgeError> {
+    let map = spec
+        .as_object()
+        .ok_or_else(|| BridgeError::new("INVALID_INPUT", "Query spec must be an object"))?;
+
+    let mut query = Query::new();
+
+    if let Some(filter_val) = map.get("filter") {
+        if !filter_val.is_null() {
+            query = query.filter(parse_filter(filter_val)?);
+        }
+    }
+
+    if let Some(sorts) = map.get("sorts").and_then(Value::as_array) {
+        for sort_item in sorts {
+            let field = req_str(sort_item, "field")?;
+            let order_str = opt_str(sort_item, "order").unwrap_or("asc");
+            let order = match order_str {
+                "asc" => SortOrder::Asc,
+                "desc" => SortOrder::Desc,
+                _ => {
+                    return Err(BridgeError::new(
+                        "INVALID_INPUT",
+                        format!("Invalid sort order '{order_str}'"),
+                    ))
+                }
+            };
+            query = query.sort(field, order);
+        }
+    }
+
+    if let Some(offset) = map.get("offset").and_then(Value::as_i64) {
+        if offset >= 0 {
+            query = query.offset(offset as usize);
+        }
+    }
+
+    if let Some(limit) = map.get("limit").and_then(Value::as_i64) {
+        if limit >= 0 {
+            query = query.limit(limit as usize);
+        }
+    }
+
+    if let Some(cursor) = map.get("afterCursor").and_then(Value::as_str) {
+        query = query.after_cursor(cursor);
+    }
+
+    if let Some(select) = map.get("select").and_then(Value::as_array) {
+        let mut fields = Vec::with_capacity(select.len());
+        for f in select {
+            let s = f
+                .as_str()
+                .ok_or_else(|| BridgeError::new("INVALID_INPUT", "Select field must be string"))?;
+            fields.push(s.to_string());
+        }
+        query = query.select(fields);
+    }
+
+    Ok(query)
+}
+
+fn parse_filter(val: &Value) -> Result<Filter, BridgeError> {
+    let kind = req_str(val, "type")?;
+    match kind {
+        "field" => {
+            let field = req_str(val, "field")?;
+            let op = req_str(val, "op")?;
+            let target = val
+                .as_object()
+                .and_then(|m| m.get("value"))
+                .cloned()
+                .ok_or_else(|| BridgeError::new("INVALID_INPUT", "Missing filter 'value'"))?;
+            let cond = where_field(field);
+            let filter = match op {
+                "eq" => cond.eq(target),
+                "ne" => cond.ne(target),
+                "gt" => cond.gt(target),
+                "gte" => cond.gte(target),
+                "lt" => cond.lt(target),
+                "lte" => cond.lte(target),
+                "contains" => cond.contains(target),
+                "in" => {
+                    let list = target.as_array().ok_or_else(|| {
+                        BridgeError::new("INVALID_INPUT", "'in' operator requires array value")
+                    })?;
+                    cond.in_list(list.to_vec())
+                }
+                _ => {
+                    return Err(BridgeError::new(
+                        "INVALID_INPUT",
+                        format!("Unknown comparison operator '{op}'"),
+                    ))
+                }
+            };
+            Ok(filter)
+        }
+        "and" | "or" => {
+            let arr = val
+                .as_object()
+                .and_then(|m| m.get("filters"))
+                .and_then(Value::as_array)
+                .ok_or_else(|| BridgeError::new("INVALID_INPUT", "Missing 'filters' array"))?;
+            let mut parsed = Vec::with_capacity(arr.len());
+            for item in arr {
+                parsed.push(parse_filter(item)?);
+            }
+            if kind == "and" {
+                Ok(Filter::And(parsed))
+            } else {
+                Ok(Filter::Or(parsed))
+            }
+        }
+        "not" => {
+            let inner = val
+                .as_object()
+                .and_then(|m| m.get("filter"))
+                .ok_or_else(|| BridgeError::new("INVALID_INPUT", "Missing 'filter' in 'not'"))?;
+            Ok(Filter::negate(parse_filter(inner)?))
+        }
+        _ => Err(BridgeError::new(
+            "INVALID_INPUT",
+            format!("Unknown filter type '{kind}'"),
+        )),
+    }
+}

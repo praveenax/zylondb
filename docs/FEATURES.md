@@ -41,9 +41,9 @@ This checklist tracks implemented capabilities and planned features across the Z
 - [x] Projections (`select`) and aggregations (`count`, `sum`, `avg`, `min`, `max`)
 
 ## 5. Node.js Native Bindings & TypeScript SDK (`crates/zylon-node`, `packages/zylondb`)
-- [ ] `napi-rs` bindings exposing async `open`, `close`, and collection operations
-- [ ] Idiomatic TypeScript SDK (`ZylonDB.open`, `db.collection`, typed queries)
-- [ ] Error mapping from Rust `io::Error` to typed JS/TS errors
+- [x] Node-API (`napi_register_module_v1`) native bindings exposing `open`, `close`, and collection/query operations
+- [x] Idiomatic TypeScript SDK (`ZylonDB.open`, `db.collection`, typed queries)
+- [x] Error mapping from Rust `io::Error` & `IndexError` to typed `ZylonError`
 - [ ] Prebuilt native binaries for Windows, macOS, and Linux
 
 ## 6. CLI & Developer Tooling (`packages/zylondb-cli`, `packages/zylondb-mcp`)
