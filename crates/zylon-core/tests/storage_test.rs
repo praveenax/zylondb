@@ -29,6 +29,38 @@ fn persists_updates_and_deletes() {
 }
 
 #[test]
+fn writes_and_validates_versioned_file_header() {
+    let path = TempLog::new("versioned-header");
+    {
+        let mut db = StorageEngine::open(path.path()).unwrap();
+        db.put("user:1", "Alice").unwrap();
+    }
+
+    let bytes = fs::read(path.path()).unwrap();
+    assert_eq!(&bytes[..8], b"ZYLONDB\0");
+    assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 1);
+
+    let mut db = StorageEngine::open(path.path()).unwrap();
+    assert_eq!(db.get("user:1").unwrap(), Some("Alice".to_string()));
+}
+
+#[test]
+fn rejects_unknown_file_version_without_modifying_file() {
+    let path = TempLog::new("unknown-version");
+    let mut bytes = b"ZYLONDB\0".to_vec();
+    bytes.extend_from_slice(&2u32.to_le_bytes());
+    bytes.extend_from_slice(b"untouched");
+    fs::write(path.path(), &bytes).unwrap();
+
+    let error = match StorageEngine::open(path.path()) {
+        Ok(_) => panic!("open accepted an unknown file version"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert_eq!(fs::read(path.path()).unwrap(), bytes);
+}
+
+#[test]
 fn truncates_a_partial_header_and_accepts_new_writes() {
     let path = TempLog::new("partial-header");
 
@@ -84,7 +116,7 @@ fn drops_a_final_record_whose_checksum_does_not_match() {
         db.put("user:2", "Bob").unwrap();
     }
 
-    let first_end = record_end(path.path(), 0);
+    let first_end = record_end(path.path(), first_record_offset());
     flip_byte(path.path(), file_len(path.path()) - 1);
 
     let mut db = StorageEngine::open(path.path()).unwrap();
@@ -104,7 +136,7 @@ fn rejects_checksum_damage_when_later_records_follow() {
     }
 
     let original_len = file_len(path.path());
-    let first_end = record_end(path.path(), 0);
+    let first_end = record_end(path.path(), first_record_offset());
     flip_byte(path.path(), first_end - 1);
 
     let error = match StorageEngine::open(path.path()) {
@@ -209,4 +241,8 @@ fn record_end(path: &Path, offset: u64) -> u64 {
     file.read_exact(&mut header).unwrap();
     let size = u32::from_le_bytes(header[..4].try_into().unwrap()) as u64;
     offset + 8 + size
+}
+
+fn first_record_offset() -> u64 {
+    12
 }

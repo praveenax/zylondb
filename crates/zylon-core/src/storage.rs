@@ -6,6 +6,9 @@ use std::{
 };
 
 const MAX_RECORD_SIZE: usize = 16 * 1024 * 1024;
+const FILE_MAGIC: &[u8; 8] = b"ZYLONDB\0";
+const FILE_VERSION: u32 = 1;
+const FILE_HEADER_SIZE: u64 = 12;
 const OP_PUT: u8 = 1;
 const OP_DELETE: u8 = 2;
 
@@ -33,6 +36,7 @@ impl StorageEngine {
             .open(path)?;
 
         lock_exclusive(&file)?;
+        initialize_or_validate_header(&mut file)?;
         let index = recover(&mut file)?;
 
         Ok(Self { file, index })
@@ -158,9 +162,9 @@ fn lock_exclusive(file: &File) -> io::Result<()> {
 }
 
 fn recover(file: &mut File) -> io::Result<HashMap<Vec<u8>, u64>> {
-    let file_len = file.seek(SeekFrom::End(0))?;
+        let file_len = file.seek(SeekFrom::End(0))?;
     let mut index = HashMap::new();
-    let mut offset = 0u64;
+        let mut offset = FILE_HEADER_SIZE;
 
     while offset < file_len {
         let remaining = file_len - offset;
@@ -231,6 +235,43 @@ fn recover(file: &mut File) -> io::Result<HashMap<Vec<u8>, u64>> {
 
     file.seek(SeekFrom::End(0))?;
     Ok(index)
+}
+
+fn initialize_or_validate_header(file: &mut File) -> io::Result<()> {
+    let file_len = file.metadata()?.len();
+    if file_len == 0 {
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(FILE_MAGIC)?;
+        file.write_all(&FILE_VERSION.to_le_bytes())?;
+        file.sync_all()?;
+        return Ok(());
+    }
+
+    if file_len < FILE_HEADER_SIZE {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "Incomplete database file header",
+        ));
+    }
+
+    file.seek(SeekFrom::Start(0))?;
+    let mut header = [0u8; FILE_HEADER_SIZE as usize];
+    file.read_exact(&mut header)?;
+    if &header[..FILE_MAGIC.len()] != FILE_MAGIC {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "Invalid database file magic",
+        ));
+    }
+
+    let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
+    if version != FILE_VERSION {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("Unsupported database file version: {version}"),
+        ));
+    }
+    Ok(())
 }
 
 fn discard_torn_tail(file: &File, len: u64) -> io::Result<()> {
