@@ -20,6 +20,13 @@ export interface CompactionStats {
   bytesAfter: number;
 }
 
+export interface StorageStats {
+  liveKeys: number;
+  fileSize: number;
+  liveBytes: number;
+  reclaimableBytes: number;
+}
+
 export class Collection<T extends DocumentRecord = DocumentRecord> {
   private readonly handle: number;
   readonly name: string;
@@ -108,6 +115,14 @@ export class ZylonDB {
 
   async compact(): Promise<CompactionStats> {
     return nativeDispatch<CompactionStats>(this.handle, "compact", {});
+  }
+
+  async stats(): Promise<StorageStats> {
+    return nativeDispatch<StorageStats>(this.handle, "stats", {});
+  }
+
+  async collections(): Promise<string[]> {
+    return nativeDispatch<string[]>(this.handle, "collections", {});
   }
 
   async close(): Promise<void> {

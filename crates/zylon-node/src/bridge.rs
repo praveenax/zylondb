@@ -86,6 +86,8 @@ impl NativeEngine {
             "createIndex" => self.op_create_index(&payload),
             "query" => self.op_query(&payload),
             "compact" => self.op_compact(),
+            "stats" => self.op_stats(),
+            "collections" => self.op_collections(),
             _ => Err(BridgeError::new(
                 "INVALID_INPUT",
                 format!("Unknown operation '{op}'"),
@@ -243,6 +245,21 @@ impl NativeEngine {
             "{{\"recordsKept\":{},\"bytesBefore\":{},\"bytesAfter\":{}}}",
             stats.records_kept, stats.bytes_before, stats.bytes_after
         ))
+    }
+
+    fn op_stats(&mut self) -> Result<String, BridgeError> {
+        let db = self.db_mut()?;
+        let stats = db.stats().map_err(|e| BridgeError::from_io(&e))?;
+        Ok(format!(
+            "{{\"liveKeys\":{},\"fileSize\":{},\"liveBytes\":{},\"reclaimableBytes\":{}}}",
+            stats.live_keys, stats.file_size, stats.live_bytes, stats.reclaimable_bytes
+        ))
+    }
+
+    fn op_collections(&mut self) -> Result<String, BridgeError> {
+        let db = self.db_mut()?;
+        let names: Vec<Value> = db.collections().into_iter().map(Value::String).collect();
+        Ok(Value::Array(names).to_json())
     }
 }
 

@@ -47,7 +47,7 @@ This checklist tracks implemented capabilities and planned features across the Z
 - [ ] Prebuilt native binaries for Windows, macOS, and Linux
 
 ## 6. CLI & Developer Tooling (`packages/zylondb-cli`, `packages/zylondb-mcp`)
-- [ ] CLI (`zylondb`) for inspecting, compacting, and querying `.db` files
-- [ ] Interactive REPL shell
-- [ ] Benchmarks suite (`benchmarks/`) comparing throughput and latency
-- [ ] MCP server (`zylondb-mcp`) for AI agent database inspection
+- [x] CLI (`zylondb`) for inspecting, compacting, and querying databases
+- [x] Interactive REPL shell (`zylondb repl <dbDir>`)
+- [x] Benchmarks suite (`benchmarks/benchmark.ts`) measuring throughput and latency
+- [x] MCP server (`zylondb-mcp`) for AI agent database inspection

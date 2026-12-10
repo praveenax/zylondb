@@ -1,0 +1,13 @@
+{
+  "name": "zylondb-cli",
+  "version": "0.1.0",
+  "description": "CLI and interactive REPL for ZylonDB",
+  "type": "module",
+  "bin": {
+    "zylondb": "./src/cli.ts"
+  },
+  "scripts": {
+    "test": "node --test ./test/cli.test.ts"
+  },
+  "license": "MIT"
+}
