@@ -84,17 +84,27 @@ func main() {
 
 ## Benchmarks
 
-Measured with [benchmarks/benchmark.ts](benchmarks/benchmark.ts) against the compiled release native addon (`SyncPolicy::Always`, `200` records, B-Tree indexed range query):
+Measured with [benchmarks/compare.ts](benchmarks/compare.ts) against the compiled release native addon (`Node v22.19.0`, `win32-x64`, `AMD Ryzen 5 2400G`, `300` records, B-Tree indexed range query):
 
-| Operation | Throughput | Avg Latency | p50 | p95 | p99 |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| **Point Lookup (`get`)** | **50,760 ops/s** | 0.019 ms | 0.016 ms | 0.027 ms | 0.080 ms |
-| **Indexed Range Query (`limit 10`)** | **6,916 ops/s** | 0.144 ms | 0.108 ms | 0.278 ms | 0.909 ms |
-| **Sequential Insert (`SyncPolicy::Always`)** | **820 ops/s** | 1.212 ms | 1.080 ms | 1.714 ms | 2.997 ms |
+### Durable Sync (`ZylonDB Always` vs `SQLite WAL + FULL`)
 
-Reproduce locally:
+| Operation | ZylonDB | SQLite (`node:sqlite`) |
+| :--- | :--- | :--- |
+| **Insert** | **830 ops/s** (1.124 ms p50) | 761 ops/s (1.220 ms p50) |
+| **Point Lookup (`get`)** | **50,591 ops/s** (0.016 ms p50) | 63,876 ops/s (0.007 ms p50) |
+| **Indexed Range (`limit 10`)** | **11,745 ops/s** (0.078 ms p50) | 6,020 ops/s (0.149 ms p50) |
+
+### Buffered / Batch Sync (`ZylonDB Batch` vs `SQLite WAL + NORMAL`)
+
+| Operation | ZylonDB | SQLite (`node:sqlite`) |
+| :--- | :--- | :--- |
+| **Insert** | **29,914 ops/s** (0.023 ms p50) | 12,299 ops/s (0.048 ms p50) |
+| **Point Lookup (`get`)** | **46,043 ops/s** (0.016 ms p50) | 135,820 ops/s (0.007 ms p50) |
+| **Indexed Range (`limit 10`)** | **11,470 ops/s** (0.087 ms p50) | 22,459 ops/s (0.044 ms p50) |
+
+Reproduce locally (see [benchmarks/README.md](benchmarks/README.md)):
 ```powershell
-node benchmarks\benchmark.ts
+node --no-warnings benchmarks\compare.ts
 ```
 
 ---
