@@ -260,6 +260,7 @@ pub struct StorageEngine {
     last_sync: Instant,
     dirty: bool,
     read_buf: Vec<u8>,
+    write_buf: Vec<u8>,
     cache: ReadCache,
 }
 
@@ -303,6 +304,7 @@ impl StorageEngine {
             last_sync: Instant::now(),
             dirty: false,
             read_buf: Vec::new(),
+            write_buf: Vec::new(),
             cache: ReadCache::new(DEFAULT_READ_CACHE_CAPACITY),
         })
     }
@@ -354,14 +356,12 @@ impl StorageEngine {
         value: &[u8],
         expires_at_ms: Option<u64>,
     ) -> io::Result<IndexEntry> {
-        let record = encode_record(operation, key, value, expires_at_ms)?;
-        let record_size = record.len() as u64;
-        let offset = {
-            let file = self.file_mut();
-            let offset = file.seek(SeekFrom::End(0))?;
-            file.write_all(&record)?;
-            offset
-        };
+        self.write_buf.clear();
+        encode_record_into(&mut self.write_buf, operation, key, value, expires_at_ms)?;
+        let record_size = self.write_buf.len() as u64;
+        let file = self.file.as_mut().expect("storage file handle is open");
+        let offset = file.seek(SeekFrom::End(0))?;
+        file.write_all(&self.write_buf)?;
         self.maybe_sync(false)?;
 
         Ok(IndexEntry {
@@ -579,10 +579,11 @@ impl StorageEngine {
             return Ok(());
         }
 
-        let mut encoded_ops = Vec::with_capacity(batch.ops.len());
-        let mut total_bytes = 0usize;
+        self.write_buf.clear();
+        let mut record_meta = Vec::with_capacity(batch.ops.len());
         for op in &batch.ops {
-            let (record, expires_at_ms) = match op {
+            let record_start = self.write_buf.len();
+            let expires_at_ms = match op {
                 BatchOp::Put { key, value, ttl } => {
                     let expires_at_ms = ttl.map(compute_expires_at_ms).transpose()?;
                     let operation = if expires_at_ms.is_some() {
@@ -590,40 +591,38 @@ impl StorageEngine {
                     } else {
                         OP_PUT
                     };
-                    (
-                        encode_record(operation, key.as_bytes(), value.as_bytes(), expires_at_ms)?,
+                    encode_record_into(
+                        &mut self.write_buf,
+                        operation,
+                        key.as_bytes(),
+                        value.as_bytes(),
                         expires_at_ms,
-                    )
+                    )?;
+                    expires_at_ms
                 }
                 BatchOp::Delete { key } => {
-                    (encode_record(OP_DELETE, key.as_bytes(), &[], None)?, None)
+                    encode_record_into(&mut self.write_buf, OP_DELETE, key.as_bytes(), &[], None)?;
+                    None
                 }
             };
-            total_bytes = total_bytes
-                .checked_add(record.len())
-                .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "Batch too large"))?;
-            encoded_ops.push((op, record, expires_at_ms));
+            record_meta.push(((self.write_buf.len() - record_start) as u64, expires_at_ms));
         }
 
-        let mut buffer = Vec::with_capacity(total_bytes);
-        let base_offset = self.file_mut().seek(SeekFrom::End(0))?;
+        let file = self.file.as_mut().expect("storage file handle is open");
+        let base_offset = file.seek(SeekFrom::End(0))?;
         let mut current_offset = base_offset;
-        let mut staged_entries = Vec::with_capacity(encoded_ops.len());
-
-        for (op, record, expires_at_ms) in encoded_ops {
-            let record_size = record.len() as u64;
-            buffer.extend_from_slice(&record);
-            staged_entries.push((op, current_offset, record_size, expires_at_ms));
+        let mut staged_entries = Vec::with_capacity(record_meta.len());
+        for (record_size, expires_at_ms) in record_meta {
+            staged_entries.push((current_offset, record_size, expires_at_ms));
             current_offset += record_size;
         }
 
-        {
-            let file = self.file_mut();
-            file.write_all(&buffer)?;
-        }
+        file.write_all(&self.write_buf)?;
         self.maybe_sync(true)?;
 
-        for (op, offset, record_size, expires_at_ms) in staged_entries {
+        for ((offset, record_size, expires_at_ms), op) in
+            staged_entries.into_iter().zip(&batch.ops)
+        {
             match op {
                 BatchOp::Put { key, .. } => {
                     self.cache.invalidate(key.as_bytes());
@@ -793,6 +792,18 @@ pub(crate) fn encode_record(
     value: &[u8],
     expires_at_ms: Option<u64>,
 ) -> io::Result<Vec<u8>> {
+    let mut record = Vec::new();
+    encode_record_into(&mut record, operation, key, value, expires_at_ms)?;
+    Ok(record)
+}
+
+pub(crate) fn encode_record_into(
+    record: &mut Vec<u8>,
+    operation: u8,
+    key: &[u8],
+    value: &[u8],
+    expires_at_ms: Option<u64>,
+) -> io::Result<()> {
     if key.is_empty() || key.len() > u32::MAX as usize || value.len() > u32::MAX as usize {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
@@ -813,7 +824,8 @@ pub(crate) fn encode_record(
         ));
     }
 
-    let mut record = Vec::with_capacity(RECORD_HEADER_SIZE as usize + size);
+    let start = record.len();
+    record.reserve(RECORD_HEADER_SIZE as usize + size);
     record.extend_from_slice(&(size as u32).to_le_bytes());
     record.extend_from_slice(&[0u8; 4]); // placeholder for checksum
     record.push(operation);
@@ -825,10 +837,11 @@ pub(crate) fn encode_record(
     record.extend_from_slice(key);
     record.extend_from_slice(value);
 
-    let checksum = crc32fast::hash(&record[RECORD_HEADER_SIZE as usize..]);
-    record[4..8].copy_from_slice(&checksum.to_le_bytes());
+    let payload_start = start + RECORD_HEADER_SIZE as usize;
+    let checksum = crc32fast::hash(&record[payload_start..]);
+    record[start + 4..start + 8].copy_from_slice(&checksum.to_le_bytes());
 
-    Ok(record)
+    Ok(())
 }
 
 pub(crate) fn read_record_value(

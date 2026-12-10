@@ -131,6 +131,7 @@ impl NativeEngine {
 
         match op {
             "insert" => self.op_insert(&payload),
+            "insertMany" => self.op_insert_many(&payload),
             "insertWithTtl" => self.op_insert_with_ttl(&payload),
             "upsert" => self.op_upsert(&payload),
             "get" => self.op_get(&payload),
@@ -166,6 +167,39 @@ impl NativeEngine {
             }
         }
         Ok(saved.to_json())
+    }
+
+    fn op_insert_many(&mut self, payload: &Value) -> Result<String, BridgeError> {
+        let col_name = req_str(payload, "collection")?;
+        let docs_value = payload
+            .as_object()
+            .and_then(|m| m.get("docs"))
+            .and_then(Value::as_array)
+            .ok_or_else(|| BridgeError::new("INVALID_INPUT", "Missing array field 'docs'"))?;
+        let docs = docs_value
+            .iter()
+            .map(|value| {
+                Document::from_json(&value.to_json())
+                    .map_err(|e| BridgeError::new("INVALID_INPUT", e.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(indexes) = self.indexes.get(col_name) {
+            indexes
+                .validate_inserts(&docs)
+                .map_err(|e| BridgeError::from_index(&e))?;
+        }
+
+        let db = self.db.as_mut().ok_or_else(|| BridgeError::new("CLOSED", "Database is closed"))?;
+        let mut col = db.collection(col_name).map_err(|e| BridgeError::from_io(&e))?;
+        let saved = col.insert_many(docs).map_err(|e| BridgeError::from_io(&e))?;
+        if let Some(indexes) = self.indexes.get_mut(col_name) {
+            for doc in &saved {
+                indexes
+                    .on_insert(doc)
+                    .map_err(|e| BridgeError::from_index(&e))?;
+            }
+        }
+        Ok(Value::Array(saved.into_iter().map(Value::from).collect()).to_json())
     }
 
     fn op_insert_with_ttl(&mut self, payload: &Value) -> Result<String, BridgeError> {

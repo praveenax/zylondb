@@ -50,6 +50,14 @@ export class Collection<T extends DocumentRecord = DocumentRecord> {
     });
   }
 
+  /** Insert many documents in one storage batch (one durability sync). */
+  async insertMany(docs: T[]): Promise<Array<T & { _id: string }>> {
+    return nativeDispatch<Array<T & { _id: string }>>(this.handle, "insertMany", {
+      collection: this.name,
+      docs,
+    });
+  }
+
   async insertWithTtl(doc: T, ttlMs: number): Promise<T & { _id: string }> {
     return nativeDispatch<T & { _id: string }>(this.handle, "insertWithTtl", {
       collection: this.name,

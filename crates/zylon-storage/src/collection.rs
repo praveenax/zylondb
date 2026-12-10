@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     io::{self, ErrorKind},
     path::Path,
     sync::Arc,
@@ -144,6 +144,33 @@ impl<'a> Collection<'a> {
         }
         self.engine.put(&key, &doc.to_json())?;
         Ok(doc)
+    }
+
+    /// Insert multiple documents using one storage batch and one durability sync.
+    pub fn insert_many(&mut self, docs: Vec<Document>) -> io::Result<Vec<Document>> {
+        let mut batch = WriteBatch::new();
+        let mut ids = HashSet::with_capacity(docs.len());
+        let mut saved_docs = Vec::with_capacity(docs.len());
+        for doc in docs {
+            let (id, doc) = self.prepare_doc(doc)?;
+            if !ids.insert(id.clone()) {
+                return Err(io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    format!("Duplicate document '{id}' in insert batch"),
+                ));
+            }
+            let key = self.doc_key(&id)?;
+            if self.engine.contains_key(&key) {
+                return Err(io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    format!("Document '{id}' already exists in collection '{}'", self.name),
+                ));
+            }
+            batch.put(key, doc.to_json());
+            saved_docs.push(doc);
+        }
+        self.engine.apply_batch(batch)?;
+        Ok(saved_docs)
     }
 
     /// Insert a new document with a TTL, auto-generating `_id` if not set.

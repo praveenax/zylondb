@@ -4,8 +4,8 @@ use std::{
     io::{self, ErrorKind, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -14,7 +14,7 @@ use std::{
 use crate::storage::{
     BatchOp, CompactionStats, DEFAULT_READ_CACHE_CAPACITY, FILE_HEADER_SIZE, FILE_MAGIC,
     FILE_VERSION, OP_DELETE, OP_PUT, OP_PUT_TTL, ReadCache, StorageStats, SyncPolicy, WriteBatch,
-    compute_expires_at_ms, encode_record, initialize_or_validate_header, is_expired,
+    compute_expires_at_ms, encode_record, encode_record_into, initialize_or_validate_header, is_expired,
     lock_exclusive, now_ms, read_record_value, read_record_value_with_buf, scan_records,
 };
 
@@ -49,6 +49,18 @@ struct SegmentedIndexEntry {
     expires_at_ms: Option<u64>,
 }
 
+struct PendingWriteGuard<'a> {
+    pending: &'a AtomicUsize,
+    notify: &'a Condvar,
+}
+
+impl Drop for PendingWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.pending.fetch_sub(1, Ordering::AcqRel);
+        self.notify.notify_all();
+    }
+}
+
 struct EngineState {
     dir: PathBuf,
     active_id: u64,
@@ -61,7 +73,11 @@ struct EngineState {
     last_sync: Instant,
     dirty: bool,
     read_buf: Vec<u8>,
+    write_buf: Vec<u8>,
     cache: ReadCache,
+    write_generation: u64,
+    synced_generation: u64,
+    sync_in_progress: bool,
 }
 
 impl EngineState {
@@ -70,6 +86,7 @@ impl EngineState {
             self.active_file.sync_all()?;
             self.dirty = false;
             self.last_sync = Instant::now();
+            self.synced_generation = self.write_generation;
         }
         Ok(())
     }
@@ -133,8 +150,10 @@ pub struct SegmentedStorageEngine {
     _lock_file: File,
     config: SegmentedConfig,
     state: Arc<Mutex<EngineState>>,
+    sync_cv: Condvar,
+    pending_writers: AtomicUsize,
     compaction_in_progress: Arc<AtomicBool>,
-    bg_handle: Option<JoinHandle<io::Result<CompactionStats>>>,
+    bg_handle: Mutex<Option<JoinHandle<io::Result<CompactionStats>>>>,
 }
 
 impl SegmentedStorageEngine {
@@ -197,23 +216,29 @@ impl SegmentedStorageEngine {
             last_sync: Instant::now(),
             dirty: false,
             read_buf: Vec::new(),
+            write_buf: Vec::new(),
             cache: ReadCache::new(DEFAULT_READ_CACHE_CAPACITY),
+            write_generation: 0,
+            synced_generation: 0,
+            sync_in_progress: false,
         }));
 
         Ok(Self {
             _lock_file: lock_file,
             config,
             state,
+            sync_cv: Condvar::new(),
+            pending_writers: AtomicUsize::new(0),
             compaction_in_progress: Arc::new(AtomicBool::new(false)),
-            bg_handle: None,
+            bg_handle: Mutex::new(None),
         })
     }
 
-    pub fn put(&mut self, key: &str, value: &str) -> io::Result<()> {
+    pub fn put(&self, key: &str, value: &str) -> io::Result<()> {
         self.append_single(OP_PUT, key.as_bytes(), value.as_bytes(), None)
     }
 
-    pub fn put_with_ttl(&mut self, key: &str, value: &str, ttl: Duration) -> io::Result<()> {
+    pub fn put_with_ttl(&self, key: &str, value: &str, ttl: Duration) -> io::Result<()> {
         let expires_at_ms = compute_expires_at_ms(ttl)?;
         self.append_single(
             OP_PUT_TTL,
@@ -223,21 +248,27 @@ impl SegmentedStorageEngine {
         )
     }
 
-    pub fn delete(&mut self, key: &str) -> io::Result<()> {
+    pub fn delete(&self, key: &str) -> io::Result<()> {
         self.append_single(OP_DELETE, key.as_bytes(), &[], None)
     }
 
     fn append_single(
-        &mut self,
+        &self,
         operation: u8,
         key: &[u8],
         value: &[u8],
         expires_at_ms: Option<u64>,
     ) -> io::Result<()> {
-        let record = encode_record(operation, key, value, expires_at_ms)?;
-        let record_size = record.len() as u64;
-        let should_auto_compact = {
+        self.pending_writers.fetch_add(1, Ordering::AcqRel);
+        let pending_guard = PendingWriteGuard {
+            pending: &self.pending_writers,
+            notify: &self.sync_cv,
+        };
+        let (should_auto_compact, sync_generation) = {
             let mut state = self.state.lock().expect("engine mutex poisoned");
+            state.write_buf.clear();
+            encode_record_into(&mut state.write_buf, operation, key, value, expires_at_ms)?;
+            let record_size = state.write_buf.len() as u64;
             if state.active_size > FILE_HEADER_SIZE
                 && state.active_size.saturating_add(record_size) > self.config.max_segment_bytes
             {
@@ -245,9 +276,19 @@ impl SegmentedStorageEngine {
             }
 
             let offset = state.active_file.seek(SeekFrom::End(0))?;
-            state.active_file.write_all(&record)?;
+            {
+                let EngineState { active_file, write_buf, .. } = &mut *state;
+                active_file.write_all(write_buf)?;
+            }
             state.active_size = offset + record_size;
-            state.maybe_sync(false)?;
+            state.write_generation = state.write_generation.saturating_add(1);
+            let sync_generation = if state.sync_policy == SyncPolicy::Always {
+                state.dirty = true;
+                Some(state.write_generation)
+            } else {
+                state.maybe_sync(false)?;
+                None
+            };
 
             let segment_id = state.active_id;
             state.cache.invalidate(key);
@@ -269,10 +310,18 @@ impl SegmentedStorageEngine {
                 _ => {}
             }
 
-            self.config
-                .auto_compact_threshold
-                .is_some_and(|threshold| state.sealed_ids.len() >= threshold)
+            (
+                self.config
+                    .auto_compact_threshold
+                    .is_some_and(|threshold| state.sealed_ids.len() >= threshold),
+                sync_generation,
+            )
         };
+
+        drop(pending_guard);
+        if let Some(generation) = sync_generation {
+            self.group_commit(generation)?;
+        }
 
         if should_auto_compact {
             self.start_background_compaction();
@@ -280,64 +329,115 @@ impl SegmentedStorageEngine {
         Ok(())
     }
 
-    pub fn apply_batch(&mut self, batch: WriteBatch) -> io::Result<()> {
+    fn group_commit(&self, generation: u64) -> io::Result<()> {
+        let mut state = self.state.lock().expect("engine mutex poisoned");
+        loop {
+            if state.synced_generation >= generation {
+                return Ok(());
+            }
+            if state.sync_in_progress {
+                state = self
+                    .sync_cv
+                    .wait(state)
+                    .expect("engine mutex poisoned while waiting for group commit");
+                continue;
+            }
+
+            state.sync_in_progress = true;
+            while self.pending_writers.load(Ordering::Acquire) > 0 {
+                state = self
+                    .sync_cv
+                    .wait(state)
+                    .expect("engine mutex poisoned while gathering group commit");
+                if state.synced_generation >= generation {
+                    break;
+                }
+            }
+
+            let sync_result = if state.synced_generation >= generation {
+                Ok(())
+            } else {
+                state.sync_active()
+            };
+            state.sync_in_progress = false;
+            self.sync_cv.notify_all();
+            sync_result?;
+        }
+    }
+
+    pub fn apply_batch(&self, batch: WriteBatch) -> io::Result<()> {
         if batch.ops.is_empty() {
             return Ok(());
         }
 
-        let mut encoded_ops = Vec::with_capacity(batch.ops.len());
-        let mut total_bytes = 0usize;
-        for op in &batch.ops {
-            let (record, expires_at_ms) = match op {
-                BatchOp::Put { key, value, ttl } => {
-                    let expires_at_ms = ttl.map(compute_expires_at_ms).transpose()?;
-                    let operation = if expires_at_ms.is_some() {
-                        OP_PUT_TTL
-                    } else {
-                        OP_PUT
-                    };
-                    (
-                        encode_record(operation, key.as_bytes(), value.as_bytes(), expires_at_ms)?,
-                        expires_at_ms,
-                    )
-                }
-                BatchOp::Delete { key } => {
-                    (encode_record(OP_DELETE, key.as_bytes(), &[], None)?, None)
-                }
-            };
-            total_bytes = total_bytes
-                .checked_add(record.len())
-                .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "Batch too large"))?;
-            encoded_ops.push((op, record, expires_at_ms));
-        }
-
         let should_auto_compact = {
             let mut state = self.state.lock().expect("engine mutex poisoned");
+            state.write_buf.clear();
+            let mut record_meta = Vec::with_capacity(batch.ops.len());
+            for op in &batch.ops {
+                let record_start = state.write_buf.len();
+                let expires_at_ms = match op {
+                    BatchOp::Put { key, value, ttl } => {
+                        let expires_at_ms = ttl.map(compute_expires_at_ms).transpose()?;
+                        let operation = if expires_at_ms.is_some() {
+                            OP_PUT_TTL
+                        } else {
+                            OP_PUT
+                        };
+                        encode_record_into(
+                            &mut state.write_buf,
+                            operation,
+                            key.as_bytes(),
+                            value.as_bytes(),
+                            expires_at_ms,
+                        )?;
+                        expires_at_ms
+                    }
+                    BatchOp::Delete { key } => {
+                        encode_record_into(
+                            &mut state.write_buf,
+                            OP_DELETE,
+                            key.as_bytes(),
+                            &[],
+                            None,
+                        )?;
+                        None
+                    }
+                };
+                record_meta.push((
+                    (state.write_buf.len() - record_start) as u64,
+                    expires_at_ms,
+                ));
+            }
+            let total_bytes = state.write_buf.len() as u64;
             if state.active_size > FILE_HEADER_SIZE
-                && state.active_size.saturating_add(total_bytes as u64)
-                    > self.config.max_segment_bytes
+                && state.active_size.saturating_add(total_bytes) > self.config.max_segment_bytes
             {
                 state.rotate_segment()?;
             }
 
-            let mut buffer = Vec::with_capacity(total_bytes);
             let base_offset = state.active_file.seek(SeekFrom::End(0))?;
             let mut current_offset = base_offset;
-            let mut staged = Vec::with_capacity(encoded_ops.len());
-
-            for (op, record, expires_at_ms) in encoded_ops {
-                let record_size = record.len() as u64;
-                buffer.extend_from_slice(&record);
-                staged.push((op, current_offset, record_size, expires_at_ms));
+            let mut staged = Vec::with_capacity(record_meta.len());
+            for (record_size, expires_at_ms) in record_meta {
+                staged.push((current_offset, record_size, expires_at_ms));
                 current_offset += record_size;
             }
 
-            state.active_file.write_all(&buffer)?;
+            {
+                let EngineState { active_file, write_buf, .. } = &mut *state;
+                active_file.write_all(write_buf)?;
+            }
             state.active_size = current_offset;
+            state.write_generation = state
+                .write_generation
+                .saturating_add(batch.ops.len() as u64);
             state.maybe_sync(true)?;
 
             let segment_id = state.active_id;
-            for (op, offset, record_size, expires_at_ms) in staged {
+            for ((offset, record_size, expires_at_ms), op) in
+                staged.into_iter().zip(&batch.ops)
+            {
                 match op {
                     BatchOp::Put { key, .. } => {
                         state.cache.invalidate(key.as_bytes());
@@ -362,6 +462,8 @@ impl SegmentedStorageEngine {
                 .auto_compact_threshold
                 .is_some_and(|threshold| state.sealed_ids.len() >= threshold)
         };
+
+        self.sync_cv.notify_all();
 
         if should_auto_compact {
             self.start_background_compaction();
@@ -499,7 +601,7 @@ impl SegmentedStorageEngine {
         Ok(results)
     }
 
-    pub fn sync(&mut self) -> io::Result<()> {
+    pub fn sync(&self) -> io::Result<()> {
         let mut state = self.state.lock().expect("engine mutex poisoned");
         state.sync_active()
     }
@@ -551,11 +653,12 @@ impl SegmentedStorageEngine {
     ///
     /// Returns `false` if a compaction is already running or there are no sealed
     /// segments to compact.
-    pub fn start_background_compaction(&mut self) -> bool {
-        if let Some(handle) = self.bg_handle.as_ref()
+    pub fn start_background_compaction(&self) -> bool {
+        let mut bg_handle = self.bg_handle.lock().expect("compaction handle mutex poisoned");
+        if let Some(handle) = bg_handle.as_ref()
             && handle.is_finished()
         {
-            let _ = self.bg_handle.take().expect("checked").join();
+            let _ = bg_handle.take().expect("checked").join();
         }
 
         if self
@@ -583,13 +686,13 @@ impl SegmentedStorageEngine {
             result
         });
 
-        self.bg_handle = Some(handle);
+        *bg_handle = Some(handle);
         true
     }
 
     /// Wait for any in-flight background compaction to finish and return its result.
-    pub fn wait_for_compaction(&mut self) -> Option<io::Result<CompactionStats>> {
-        self.bg_handle.take().map(|handle| {
+    pub fn wait_for_compaction(&self) -> Option<io::Result<CompactionStats>> {
+        self.bg_handle.lock().expect("compaction handle mutex poisoned").take().map(|handle| {
             handle
                 .join()
                 .unwrap_or_else(|_| Err(io::Error::other("compaction thread panicked")))
@@ -598,7 +701,7 @@ impl SegmentedStorageEngine {
 
     /// Compact all sealed segments synchronously (or wait for an in-flight
     /// background compaction to complete).
-    pub fn compact(&mut self) -> io::Result<CompactionStats> {
+    pub fn compact(&self) -> io::Result<CompactionStats> {
         if let Some(result) = self.wait_for_compaction() {
             return result;
         }
@@ -608,7 +711,9 @@ impl SegmentedStorageEngine {
 
 impl Drop for SegmentedStorageEngine {
     fn drop(&mut self) {
-        if let Some(handle) = self.bg_handle.take() {
+        if let Ok(bg_handle) = self.bg_handle.get_mut()
+            && let Some(handle) = bg_handle.take()
+        {
             let _ = handle.join();
         }
         if let Ok(mut state) = self.state.lock() {

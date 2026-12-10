@@ -318,6 +318,36 @@ impl IndexManager {
         self.indexes.get(name)
     }
 
+    /// Check unique constraints for an entire insert batch before it is persisted.
+    pub fn validate_inserts(&self, docs: &[Document]) -> Result<(), IndexError> {
+        for index in self.indexes.values().filter(|index| index.definition.unique) {
+            let mut staged: HashMap<IndexKey, String> = HashMap::new();
+            for doc in docs {
+                let Some(doc_id) = doc.id() else {
+                    return Err(IndexError::InvalidDefinition(
+                        "document must have '_id' to be indexed".to_string(),
+                    ));
+                };
+                let Some(key) = IndexKey::from_document(doc, &index.definition.fields) else {
+                    continue;
+                };
+                index.check_unique(&key, doc_id)?;
+                if let Some(existing_id) = staged.get(&key) {
+                    if existing_id != doc_id {
+                        return Err(IndexError::UniqueViolation {
+                            index: index.definition.name.clone(),
+                            key,
+                            existing_id: existing_id.clone(),
+                        });
+                    }
+                } else {
+                    staged.insert(key, doc_id.to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Validate all unique constraints before inserting into any index.
     pub fn on_insert(&mut self, doc: &Document) -> Result<(), IndexError> {
         let Some(doc_id) = doc.id() else {
