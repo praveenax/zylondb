@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/assets/zylondb-icon.png" alt="ZylonDB Icon" width="120" height="120" />
+
 # ZylonDB
 
 **Fast by nature. Simple by design.**
