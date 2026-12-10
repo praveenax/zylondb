@@ -1,4 +1,4 @@
-use std::{cmp::Ordering, io};
+use std::{cmp::Ordering, io, ops::Bound};
 
 use zylon_index::{IndexKey, IndexKind, IndexManager};
 use zylon_storage::{Collection, Document, Value};
@@ -145,6 +145,12 @@ impl Query {
         collection: &Collection<'_>,
         indexes: Option<&IndexManager>,
     ) -> io::Result<Vec<Document>> {
+        if let Some(indexes) = indexes {
+            if let Some(docs) = self.execute_ordered_top_k(collection, indexes)? {
+                return Ok(docs);
+            }
+        }
+
         let candidates = match (indexes, &self.filter) {
             (Some(idx_mgr), Some(filter)) => {
                 if let Some(ids) = try_index_candidates(idx_mgr, filter) {
@@ -162,6 +168,104 @@ impl Query {
             _ => collection.all()?,
         };
         Ok(self.execute(&candidates))
+    }
+
+    fn execute_ordered_top_k(
+        &self,
+        collection: &Collection<'_>,
+        indexes: &IndexManager,
+    ) -> io::Result<Option<Vec<Document>>> {
+        let Some(limit) = self.limit else {
+            return Ok(None);
+        };
+        if self.sorts.len() != 1 {
+            return Ok(None);
+        }
+
+        let sort = &self.sorts[0];
+        let Some(filter) = self.filter.as_ref() else {
+            return Ok(None);
+        };
+        let Some((op, value)) = find_range_condition(filter, &sort.field) else {
+            return Ok(None);
+        };
+        let Some(key) = IndexKey::from_value(value) else {
+            return Ok(None);
+        };
+
+        let Some(definition) = indexes.list_indexes().into_iter().find(|definition| {
+            definition.kind == IndexKind::BTree
+                && definition.fields.len() == 1
+                && definition.fields[0] == sort.field
+        }) else {
+            return Ok(None);
+        };
+        // IndexKey keeps integers and floats as separate variants, while query sorting
+        // compares them numerically. Fall back when the index contains both variants.
+        if indexes.has_mixed_numeric_keys(&definition.name) {
+            return Ok(None);
+        }
+
+        let (min, max) = match op {
+            CompareOp::Gt(_) => (Bound::Excluded(&key), Bound::Unbounded),
+            CompareOp::Gte(_) => (Bound::Included(&key), Bound::Unbounded),
+            CompareOp::Lt(_) => (Bound::Unbounded, Bound::Excluded(&key)),
+            CompareOp::Lte(_) => (Bound::Unbounded, Bound::Included(&key)),
+            _ => return Ok(None),
+        };
+        let reverse = sort.order == SortOrder::Desc;
+        let Ok(entries) = indexes.range_iter(&definition.name, min, max, reverse) else {
+            return Ok(None);
+        };
+
+        if limit == 0 {
+            return Ok(Some(Vec::new()));
+        }
+
+        let mut docs = Vec::with_capacity(limit.min(256));
+        let mut skipped = 0usize;
+        let mut cursor_seen = self.after_cursor.is_none();
+
+        'range: for (_, ids) in entries {
+            // Keep IDs ascending for equal index keys, matching the stable sort order
+            // of the previous candidate path.
+            for id in ids {
+                let Some(doc) = collection.get(id)? else {
+                    continue;
+                };
+                if !self.matches(&doc) {
+                    continue;
+                }
+
+                if !cursor_seen {
+                    if doc.id() == self.after_cursor.as_deref() {
+                        cursor_seen = true;
+                    }
+                    continue;
+                }
+
+                if skipped < self.offset {
+                    skipped += 1;
+                    continue;
+                }
+
+                docs.push(doc);
+                if docs.len() == limit {
+                    break 'range;
+                }
+            }
+        }
+
+        // Existing cursor behavior leaves the result untouched if the cursor is absent.
+        // Fall back so that case retains its prior semantics.
+        if !cursor_seen {
+            return Ok(None);
+        }
+
+        if let Some(fields) = &self.projection {
+            docs = docs.iter().map(|doc| project_doc(doc, fields)).collect();
+        }
+        Ok(Some(docs))
     }
 
     pub fn count(&self, docs: &[Document]) -> usize {
@@ -210,6 +314,25 @@ impl Query {
             Some(filter) => eval_filter(filter, doc),
             None => true,
         }
+    }
+}
+
+fn find_range_condition<'a>(filter: &'a Filter, field: &str) -> Option<(&'a CompareOp, &'a Value)> {
+    match filter {
+        Filter::Field {
+            field: filter_field,
+            op,
+        } if filter_field == field => match op {
+            CompareOp::Gt(value)
+            | CompareOp::Gte(value)
+            | CompareOp::Lt(value)
+            | CompareOp::Lte(value) => Some((op, value)),
+            _ => None,
+        },
+        Filter::And(branches) => branches
+            .iter()
+            .find_map(|branch| find_range_condition(branch, field)),
+        Filter::Field { .. } | Filter::Or(_) | Filter::Not(_) => None,
     }
 }
 

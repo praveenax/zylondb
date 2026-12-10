@@ -105,33 +105,35 @@ impl IndexStore {
         }
     }
 
-    fn insert(&mut self, key: IndexKey, doc_id: String) {
+    fn insert(&mut self, key: IndexKey, doc_id: String) -> bool {
         match self {
-            IndexStore::BTree(map) => {
-                map.entry(key).or_default().insert(doc_id);
-            }
-            IndexStore::Hash(map) => {
-                map.entry(key).or_default().insert(doc_id);
-            }
+            IndexStore::BTree(map) => map.entry(key).or_default().insert(doc_id),
+            IndexStore::Hash(map) => map.entry(key).or_default().insert(doc_id),
         }
     }
 
-    fn remove(&mut self, key: &IndexKey, doc_id: &str) {
+    fn remove(&mut self, key: &IndexKey, doc_id: &str) -> bool {
         match self {
             IndexStore::BTree(map) => {
                 if let Some(ids) = map.get_mut(key) {
-                    ids.remove(doc_id);
+                    let removed = ids.remove(doc_id);
                     if ids.is_empty() {
                         map.remove(key);
                     }
+                    removed
+                } else {
+                    false
                 }
             }
             IndexStore::Hash(map) => {
                 if let Some(ids) = map.get_mut(key) {
-                    ids.remove(doc_id);
+                    let removed = ids.remove(doc_id);
                     if ids.is_empty() {
                         map.remove(key);
                     }
+                    removed
+                } else {
+                    false
                 }
             }
         }
@@ -141,6 +143,8 @@ impl IndexStore {
 pub struct SecondaryIndex {
     definition: IndexDefinition,
     store: IndexStore,
+    int_keys: usize,
+    float_keys: usize,
 }
 
 impl SecondaryIndex {
@@ -156,7 +160,12 @@ impl SecondaryIndex {
             ));
         }
         let store = IndexStore::new(definition.kind);
-        Ok(Self { definition, store })
+        Ok(Self {
+            definition,
+            store,
+            int_keys: 0,
+            float_keys: 0,
+        })
     }
 
     pub fn definition(&self) -> &IndexDefinition {
@@ -189,8 +198,18 @@ impl SecondaryIndex {
             return Ok(());
         };
         self.check_unique(&key, doc_id)?;
-        self.store.insert(key, doc_id.to_string());
+        self.insert_key(key, doc_id.to_string());
         Ok(())
+    }
+
+    fn insert_key(&mut self, key: IndexKey, doc_id: String) {
+        if self.store.insert(key.clone(), doc_id) {
+            match key {
+                IndexKey::Int(_) => self.int_keys += 1,
+                IndexKey::Float(_) => self.float_keys += 1,
+                _ => {}
+            }
+        }
     }
 
     pub fn remove(&mut self, doc: &Document) {
@@ -198,7 +217,13 @@ impl SecondaryIndex {
             return;
         };
         if let Some(key) = IndexKey::from_document(doc, &self.definition.fields) {
-            self.store.remove(&key, doc_id);
+            if self.store.remove(&key, doc_id) {
+                match key {
+                    IndexKey::Int(_) => self.int_keys -= 1,
+                    IndexKey::Float(_) => self.float_keys -= 1,
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -220,6 +245,33 @@ impl SecondaryIndex {
             results.extend(ids.iter().cloned());
         }
         Ok(results.into_iter().collect())
+    }
+
+    /// Iterate matching B-Tree keys in order without materializing all document IDs.
+    /// IDs within each key remain ascending, including for reverse key traversal.
+    pub fn range_iter<'a>(
+        &'a self,
+        min: Bound<&'a IndexKey>,
+        max: Bound<&'a IndexKey>,
+        reverse: bool,
+    ) -> Result<Box<dyn Iterator<Item = (&'a IndexKey, &'a BTreeSet<String>)> + 'a>, IndexError>
+    {
+        let IndexStore::BTree(map) = &self.store else {
+            return Err(IndexError::UnsupportedRangeQuery(
+                self.definition.name.clone(),
+            ));
+        };
+        let entries = map.range((min, max));
+        if reverse {
+            Ok(Box::new(entries.rev()))
+        } else {
+            Ok(Box::new(entries))
+        }
+    }
+
+    /// Whether numeric keys use one representation, so index order agrees with value order.
+    pub fn has_mixed_numeric_keys(&self) -> bool {
+        self.int_keys > 0 && self.float_keys > 0
     }
 }
 
@@ -284,7 +336,7 @@ impl IndexManager {
 
         for (name, key) in extracted {
             if let Some(index) = self.indexes.get_mut(&name) {
-                index.store.insert(key, doc_id.to_string());
+                index.insert_key(key, doc_id.to_string());
             }
         }
         Ok(())
@@ -307,7 +359,7 @@ impl IndexManager {
         for index in self.indexes.values_mut() {
             index.remove(old_doc);
             if let Some(new_key) = IndexKey::from_document(new_doc, &index.definition.fields) {
-                index.store.insert(new_key, doc_id.to_string());
+                index.insert_key(new_key, doc_id.to_string());
             }
         }
         Ok(())
@@ -338,6 +390,27 @@ impl IndexManager {
             .get(index_name)
             .ok_or_else(|| IndexError::IndexNotFound(index_name.to_string()))?;
         index.range(min, max)
+    }
+
+    /// Iterate matching B-Tree keys in order without collecting candidate IDs.
+    pub fn range_iter<'a>(
+        &'a self,
+        index_name: &str,
+        min: Bound<&'a IndexKey>,
+        max: Bound<&'a IndexKey>,
+        reverse: bool,
+    ) -> Result<Box<dyn Iterator<Item = (&'a IndexKey, &'a BTreeSet<String>)> + 'a>, IndexError>
+    {
+        self.indexes
+            .get(index_name)
+            .ok_or_else(|| IndexError::IndexNotFound(index_name.to_string()))?
+            .range_iter(min, max, reverse)
+    }
+
+    pub fn has_mixed_numeric_keys(&self, index_name: &str) -> bool {
+        self.indexes
+            .get(index_name)
+            .is_some_and(SecondaryIndex::has_mixed_numeric_keys)
     }
 
     pub fn gt(&self, index_name: &str, key: &IndexKey) -> Result<Vec<String>, IndexError> {
