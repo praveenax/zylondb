@@ -23,3 +23,10 @@ version = "0.1.0"
 dependencies = [
  "crc32fast",
 ]
+
+[[package]]
+name = "zylon-storage"
+version = "0.1.0"
+dependencies = [
+ "zylon-core",
+]

@@ -22,10 +22,10 @@ This checklist tracks implemented capabilities and planned features across the Z
 - [x] Multi-file segmented WAL with background compaction (`SegmentedStorageEngine`, `SegmentedConfig`, `start_background_compaction`, `wait_for_compaction`)
 
 ## 2. Disk & Document Engine (`crates/zylon-storage`)
-- [ ] Collection abstraction (namespaced document storage)
-- [ ] Auto-generated document IDs (UUID / ULID)
-- [ ] JSON / binary document serialization
-- [ ] Schema validation hooks (optional)
+- [x] Collection abstraction (namespaced document storage via `Database` & `Collection`)
+- [x] Auto-generated document IDs (26-char time-ordered ULID via `generate_ulid`)
+- [x] JSON document serialization (`Document`, `Value`, `to_json`, `from_json`)
+- [x] Schema validation hooks (`Schema`, `FieldType`, `SchemaValidator`)
 
 ## 3. Indexing (`crates/zylon-index`)
 - [ ] B-Tree secondary indexes for range queries (`gt`, `gte`, `lt`, `lte`)

@@ -5,3 +5,6 @@ edition = "2021"
 license = "MIT"
 description = "Disk engine"
 publish = false
+
+[dependencies]
+zylon-core = { path = "../zylon-core" }

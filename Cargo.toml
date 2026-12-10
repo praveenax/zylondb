@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/zylon-core"
+    "crates/zylon-core",
+    "crates/zylon-storage"
 ]
