@@ -25,6 +25,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "zylon-index"
+version = "0.1.0"
+dependencies = [
+ "zylon-storage",
+]
+
+[[package]]
 name = "zylon-storage"
 version = "0.1.0"
 dependencies = [

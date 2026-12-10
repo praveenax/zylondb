@@ -28,10 +28,10 @@ This checklist tracks implemented capabilities and planned features across the Z
 - [x] Schema validation hooks (`Schema`, `FieldType`, `SchemaValidator`)
 
 ## 3. Indexing (`crates/zylon-index`)
-- [ ] B-Tree secondary indexes for range queries (`gt`, `gte`, `lt`, `lte`)
-- [ ] Hash indexes for exact-match lookups
-- [ ] Compound / multi-field indexes
-- [ ] Unique constraint enforcement
+- [x] B-Tree secondary indexes for range queries (`gt`, `gte`, `lt`, `lte`)
+- [x] Hash indexes for exact-match lookups
+- [x] Compound / multi-field indexes (including nested dot-notation paths)
+- [x] Unique constraint enforcement (`IndexDefinition::unique`)
 
 ## 4. Query Engine (`crates/zylon-query`)
 - [ ] Fluent query builder AST (`where`, `and`, `or`, `not`)

@@ -5,3 +5,6 @@ edition = "2021"
 license = "MIT"
 description = "Index structures"
 publish = false
+
+[dependencies]
+zylon-storage = { path = "../zylon-storage" }
