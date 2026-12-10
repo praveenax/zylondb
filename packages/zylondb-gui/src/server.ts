@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -92,8 +93,91 @@ function parseScalar(raw: string): unknown {
   return raw;
 }
 
-export function createGuiServer() {
+export interface RecentDbEntry {
+  path: string;
+  lastOpenedAt: string;
+}
+
+export interface GuiServerOptions {
+  recentFilePath?: string;
+  browseDirectory?: () => Promise<string | null>;
+}
+
+const MAX_RECENT_DBS = 10;
+
+function defaultRecentFilePath(): string {
+  return process.env.ZYLON_RECENT_FILE
+    ? resolve(process.env.ZYLON_RECENT_FILE)
+    : join(homedir(), ".zylondb", "recent-databases.json");
+}
+
+function loadRecentList(filePath: string): RecentDbEntry[] {
+  if (!existsSync(filePath)) return [];
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8"));
+    return Array.isArray(parsed) ? (parsed as RecentDbEntry[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveRecentList(filePath: string, list: RecentDbEntry[]): void {
+  mkdirSync(dirname(filePath), { recursive: true });
+  writeFileSync(filePath, JSON.stringify(list, null, 2));
+}
+
+function openNativeDirectoryChooser(): Promise<string | null> {
+  if (process.platform !== "win32") {
+    return Promise.reject(
+      new Error("Native folder chooser is only supported on Windows")
+    );
+  }
+  const script = [
+    "Add-Type -AssemblyName System.Windows.Forms;",
+    "$dlg = New-Object System.Windows.Forms.FolderBrowserDialog;",
+    "$dlg.Description = 'Select a ZylonDB database folder';",
+    "$dlg.ShowNewFolderButton = $true;",
+    "if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.SelectedPath }",
+  ].join(" ");
+
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(
+      "powershell.exe",
+      ["-NoProfile", "-STA", "-Command", script],
+      { stdio: ["ignore", "pipe", "pipe"] }
+    );
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk.toString();
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk.toString();
+    });
+    child.on("error", rejectPromise);
+    child.on("close", (code) => {
+      if (code !== 0 && stderr.trim()) {
+        rejectPromise(new Error(stderr.trim()));
+        return;
+      }
+      const selected = stdout.trim();
+      resolvePromise(selected ? selected : null);
+    });
+  });
+}
+
+export function createGuiServer(options: GuiServerOptions = {}) {
   const databases = new Map<string, ManagedDb>();
+  const recentFilePath = options.recentFilePath ?? defaultRecentFilePath();
+  const browseDirectory = options.browseDirectory ?? openNativeDirectoryChooser;
+
+  function recordRecent(dbPath: string): void {
+    const current = loadRecentList(recentFilePath).filter(
+      (item) => item.path !== dbPath
+    );
+    current.unshift({ path: dbPath, lastOpenedAt: new Date().toISOString() });
+    saveRecentList(recentFilePath, current.slice(0, MAX_RECENT_DBS));
+  }
 
   function getDb(dbPath: string): ManagedDb {
     const entry = databases.get(dbPath);
@@ -124,6 +208,36 @@ export function createGuiServer() {
         return;
       }
 
+      if (method === "GET" && url.pathname === "/api/databases/recent") {
+        const recent = loadRecentList(recentFilePath).map((entry) => ({
+          ...entry,
+          exists: existsSync(entry.path),
+        }));
+        sendJson(res, 200, { recent });
+        return;
+      }
+
+      if (method === "DELETE" && url.pathname === "/api/databases/recent") {
+        const body = await readJsonBody(req);
+        const dbPath = resolve(String(body.path ?? ""));
+        const filtered = loadRecentList(recentFilePath).filter(
+          (entry) => entry.path !== dbPath
+        );
+        saveRecentList(recentFilePath, filtered);
+        sendJson(res, 200, { recent: filtered });
+        return;
+      }
+
+      if (method === "POST" && url.pathname === "/api/databases/browse") {
+        const selected = await browseDirectory();
+        if (!selected) {
+          sendJson(res, 200, { cancelled: true, path: null });
+          return;
+        }
+        sendJson(res, 200, { cancelled: false, path: selected });
+        return;
+      }
+
       if (method === "POST" && url.pathname === "/api/databases/open") {
         const body = await readJsonBody(req);
         const dbPath = resolve(String(body.path ?? "").trim());
@@ -133,6 +247,7 @@ export function createGuiServer() {
         }
         const existing = databases.get(dbPath);
         if (existing) {
+          recordRecent(existing.path);
           sendJson(res, 200, { path: existing.path, settings: existing.settings });
           return;
         }
@@ -143,6 +258,7 @@ export function createGuiServer() {
         saveSettings(dbPath, settings);
         const db = await ZylonDB.open(dbPath, toOpenOptions(settings));
         databases.set(dbPath, { path: dbPath, db, settings });
+        recordRecent(dbPath);
         sendJson(res, 200, { path: dbPath, settings });
         return;
       }

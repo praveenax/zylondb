@@ -7,7 +7,11 @@ import { createGuiServer } from "../src/server.ts";
 
 test("Windows GUI server manages databases, settings, documents, and stats", async () => {
   const dbDir = mkdtempSync(join(tmpdir(), "zylondb-gui-"));
-  const { server, closeAll } = createGuiServer();
+  const recentFile = join(dbDir, "..", `recent-${Date.now()}.json`);
+  const { server, closeAll } = createGuiServer({
+    recentFilePath: recentFile,
+    browseDirectory: async () => dbDir,
+  });
 
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const addr = server.address();
@@ -122,8 +126,33 @@ test("Windows GUI server manages databases, settings, documents, and stats", asy
       body: JSON.stringify({ path: dbDir }),
     });
     assert.equal((await closeRes.json()).closed, true);
+
+    // 9. Recently opened databases remain listed after closing and can be removed
+    const recentRes = await fetch(`${base}/api/databases/recent`);
+    assert.equal(recentRes.status, 200);
+    const recentData = await recentRes.json();
+    assert.equal(recentData.recent.length, 1);
+    assert.equal(recentData.recent[0].path, dbDir);
+    assert.equal(recentData.recent[0].exists, true);
+
+    const delRecentRes = await fetch(`${base}/api/databases/recent`, {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: dbDir }),
+    });
+    assert.equal((await delRecentRes.json()).recent.length, 0);
+
+    // 10. File/folder chooser endpoint returns selected path
+    const browseRes = await fetch(`${base}/api/databases/browse`, {
+      method: "POST",
+    });
+    assert.equal(browseRes.status, 200);
+    const browseData = await browseRes.json();
+    assert.equal(browseData.cancelled, false);
+    assert.equal(browseData.path, dbDir);
   } finally {
     await closeAll();
+    rmSync(recentFile, { force: true });
     rmSync(dbDir, { recursive: true, force: true });
   }
 });

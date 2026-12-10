@@ -271,13 +271,20 @@
     <div>
       <div class="section-title">Add / Open Database</div>
       <div class="row">
-        <input id="newDbPath" type="text" placeholder="e.g. C:\data\mydb" style="flex:1; min-width:0" />
+        <input id="newDbPath" list="recentDbOptions" type="text" placeholder="e.g. C:\data\mydb" style="flex:1; min-width:0" />
+        <datalist id="recentDbOptions"></datalist>
+        <button class="secondary" onclick="browseDb()" title="Choose database folder">Browse…</button>
         <button onclick="openDb()">Open</button>
       </div>
     </div>
 
     <div>
-      <div class="section-title">Databases</div>
+      <div class="section-title">Recent Databases</div>
+      <div id="recentDbList" class="list"></div>
+    </div>
+
+    <div>
+      <div class="section-title">Open Databases</div>
       <div id="dbList" class="list"></div>
     </div>
 
@@ -417,6 +424,7 @@
   <script>
     let state = {
       databases: [],
+      recentDatabases: [],
       activeDb: null,
       collections: [],
       activeCollection: null,
@@ -515,12 +523,52 @@ node packages\\zylondb-mcp\\src\\server.ts`;
     }
 
     async function loadDatabases() {
-      const res = await api("/api/databases");
-      state.databases = res.databases;
+      const [openRes, recentRes] = await Promise.all([
+        api("/api/databases"),
+        api("/api/databases/recent"),
+      ]);
+      state.databases = openRes.databases;
+      state.recentDatabases = recentRes.recent || [];
       if (!state.activeDb && state.databases.length > 0) {
         state.activeDb = state.databases[0].path;
       }
       renderDatabases();
+      renderRecentDatabases();
+    }
+
+    function renderRecentDatabases() {
+      const list = document.getElementById("recentDbList");
+      const datalist = document.getElementById("recentDbOptions");
+      list.innerHTML = "";
+      datalist.innerHTML = "";
+
+      if (state.recentDatabases.length === 0) {
+        list.innerHTML = `<div style="font-size:12px; color:var(--muted); padding:4px 2px">No recent databases yet</div>`;
+        return;
+      }
+
+      for (const entry of state.recentDatabases) {
+        const opt = document.createElement("option");
+        opt.value = entry.path;
+        datalist.appendChild(opt);
+
+        const item = document.createElement("div");
+        item.className = "list-item";
+        const escaped = entry.path.replace(/\\/g, "\\\\");
+        const statusDot = entry.exists ? "" : " (missing)";
+        item.innerHTML = `<span class="name" title="${entry.path}">${entry.path}${statusDot}</span>
+          <button class="secondary" style="padding:2px 6px" title="Remove from recent" onclick="event.stopPropagation(); removeRecentDb('${escaped}')">×</button>`;
+        item.onclick = () => openDb(entry.path);
+        list.appendChild(item);
+      }
+    }
+
+    async function removeRecentDb(path) {
+      await api("/api/databases/recent", {
+        method: "DELETE",
+        body: JSON.stringify({ path }),
+      });
+      await loadDatabases();
     }
 
     function renderDatabases() {
@@ -537,16 +585,27 @@ node packages\\zylondb-mcp\\src\\server.ts`;
       document.getElementById("activeDbLabel").textContent = state.activeDb || "None";
     }
 
-    async function openDb() {
+    async function browseDb() {
+      try {
+        const res = await api("/api/databases/browse", { method: "POST" });
+        if (res.cancelled || !res.path) return;
+        document.getElementById("newDbPath").value = res.path;
+        await openDb(res.path);
+      } catch (e) {
+        toast("Browse error: " + e.message);
+      }
+    }
+
+    async function openDb(pathOverride) {
       const input = document.getElementById("newDbPath");
-      const path = input.value.trim();
+      const path = (pathOverride || input.value).trim();
       if (!path) return toast("Enter a database directory path");
       try {
         const opened = await api("/api/databases/open", {
           method: "POST",
           body: JSON.stringify({ path }),
         });
-        input.value = "";
+        if (!pathOverride) input.value = "";
         state.activeDb = opened.path;
         await loadDatabases();
         await refreshAll();
