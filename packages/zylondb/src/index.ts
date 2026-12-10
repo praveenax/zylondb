@@ -20,6 +20,13 @@ export interface CompactionStats {
   bytesAfter: number;
 }
 
+export interface OpenOptions {
+  syncPolicy?: "always" | "batch" | "periodic" | "never";
+  syncIntervalMs?: number;
+  maxSegmentBytes?: number;
+  autoCompactThreshold?: number | null;
+}
+
 export interface StorageStats {
   liveKeys: number;
   fileSize: number;
@@ -99,8 +106,11 @@ export class ZylonDB {
     this.handle = handle;
   }
 
-  static async open(path: string): Promise<ZylonDB> {
-    const handle = nativeOpen(path);
+  static async open(path: string, options?: OpenOptions): Promise<ZylonDB> {
+    const handle = nativeOpen(
+      path,
+      options as Record<string, unknown> | undefined
+    );
     return new ZylonDB(handle);
   }
 

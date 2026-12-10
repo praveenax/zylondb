@@ -1,0 +1,14 @@
+{
+  "name": "zylondb-gui",
+  "version": "0.1.0",
+  "description": "Windows GUI desktop application for ZylonDB",
+  "type": "module",
+  "bin": {
+    "zylondb-gui": "./src/server.ts"
+  },
+  "scripts": {
+    "start": "node ./src/server.ts --open",
+    "test": "node --test ./test/gui.test.ts"
+  },
+  "license": "MIT"
+}

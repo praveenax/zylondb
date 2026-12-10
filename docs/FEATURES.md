@@ -51,3 +51,4 @@ This checklist tracks implemented capabilities and planned features across the Z
 - [x] Interactive REPL shell (`zylondb repl <dbDir>`)
 - [x] Benchmarks suite (`benchmarks/benchmark.ts`) measuring throughput and latency
 - [x] MCP server (`zylondb-mcp`) for AI agent database inspection
+- [x] Windows GUI application (`packages/zylondb-gui`) for managing databases, settings, data CRUD/queries, and stats

@@ -1,0 +1,691 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ZylonDB Studio</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --panel-2: #273449;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-hover: #0ea5e9;
+      --success: #34d399;
+      --danger: #f87171;
+      --warn: #fbbf24;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      height: 100vh;
+      overflow: hidden;
+    }
+    aside {
+      width: 280px;
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      padding: 16px;
+      gap: 16px;
+      overflow-y: auto;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: 0.3px;
+    }
+    .brand span { color: var(--accent); }
+    .section-title {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      margin-bottom: 6px;
+      font-weight: 600;
+    }
+    .row { display: flex; gap: 6px; }
+    input, select, textarea {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 10px;
+      font-size: 13px;
+      font-family: inherit;
+    }
+    input:focus, select:focus, textarea:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+    button {
+      background: var(--accent);
+      color: #082f49;
+      border: none;
+      border-radius: 6px;
+      padding: 7px 12px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { background: var(--accent-hover); }
+    button.secondary {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    button.secondary:hover { background: #334155; }
+    button.danger {
+      background: rgba(248, 113, 113, 0.16);
+      color: var(--danger);
+      border: 1px solid rgba(248, 113, 113, 0.35);
+    }
+    .list { display: flex; flex-direction: column; gap: 4px; }
+    .list-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 7px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 13px;
+      background: transparent;
+      border: 1px solid transparent;
+    }
+    .list-item:hover { background: var(--panel-2); }
+    .list-item.active {
+      background: rgba(56, 189, 248, 0.14);
+      border-color: rgba(56, 189, 248, 0.4);
+      color: var(--accent);
+    }
+    .list-item .name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    main {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    header {
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .db-path { font-size: 13px; color: var(--muted); }
+    .db-path strong { color: var(--text); }
+    .pills { display: flex; gap: 8px; align-items: center; }
+    .pill {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 4px 10px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .pill strong { color: var(--text); }
+    .tabs {
+      display: flex;
+      gap: 4px;
+      padding: 10px 20px 0;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+    }
+    .tab {
+      padding: 8px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--muted);
+      cursor: pointer;
+      border-bottom: 2px solid transparent;
+    }
+    .tab.active {
+      color: var(--accent);
+      border-bottom-color: var(--accent);
+    }
+    .content {
+      flex: 1;
+      padding: 20px;
+      overflow-y: auto;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 14px;
+      align-items: center;
+    }
+    .card-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px;
+    }
+    .card .label { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+    .card .val { font-size: 22px; font-weight: 700; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    th, td {
+      text-align: left;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      font-size: 13px;
+      vertical-align: top;
+    }
+    th { color: var(--muted); font-weight: 600; background: var(--panel-2); }
+    pre {
+      margin: 0;
+      font-family: "Cascadia Code", Consolas, monospace;
+      font-size: 12px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .form-grid {
+      display: grid;
+      grid-template-columns: 220px 1fr;
+      gap: 12px;
+      max-width: 620px;
+      align-items: center;
+      background: var(--panel);
+      padding: 18px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(2, 6, 23, 0.72);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      width: 540px;
+      max-width: 92vw;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .modal textarea { width: 100%; min-height: 210px; font-family: Consolas, monospace; }
+    .toast {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      padding: 10px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      display: none;
+    }
+    .toast.show { display: block; }
+    .empty {
+      padding: 36px;
+      text-align: center;
+      color: var(--muted);
+      background: var(--panel);
+      border: 1px dashed var(--border);
+      border-radius: 8px;
+    }
+  </style>
+</head>
+<body>
+  <aside>
+    <div class="brand">Zylon<span>DB</span> Studio</div>
+
+    <div>
+      <div class="section-title">Add / Open Database</div>
+      <div class="row">
+        <input id="newDbPath" type="text" placeholder="e.g. C:\data\mydb" style="flex:1; min-width:0" />
+        <button onclick="openDb()">Open</button>
+      </div>
+    </div>
+
+    <div>
+      <div class="section-title">Databases</div>
+      <div id="dbList" class="list"></div>
+    </div>
+
+    <div>
+      <div class="section-title">Collections</div>
+      <div class="row" style="margin-bottom:8px">
+        <input id="newColName" type="text" placeholder="New collection" style="flex:1; min-width:0" />
+        <button class="secondary" onclick="createCollection()">Add</button>
+      </div>
+      <div id="colList" class="list"></div>
+    </div>
+  </aside>
+
+  <main>
+    <header>
+      <div class="db-path">Active DB: <strong id="activeDbLabel">None</strong></div>
+      <div class="pills">
+        <div class="pill">Keys: <strong id="pillKeys">0</strong></div>
+        <div class="pill">Size: <strong id="pillSize">0 B</strong></div>
+        <div class="pill">Reclaimable: <strong id="pillReclaim">0 B</strong></div>
+        <button class="secondary" onclick="refreshAll()">Refresh</button>
+        <button onclick="runCompact()">Compact</button>
+      </div>
+    </header>
+
+    <div class="tabs">
+      <div class="tab active" data-tab="data" onclick="switchTab('data')">Data Explorer</div>
+      <div class="tab" data-tab="stats" onclick="switchTab('stats')">Database Stats</div>
+      <div class="tab" data-tab="settings" onclick="switchTab('settings')">Settings</div>
+    </div>
+
+    <div class="content">
+      <section id="tab-data">
+        <div class="toolbar">
+          <input id="filterField" type="text" placeholder="Field (e.g. age)" style="width:140px" />
+          <select id="filterOp">
+            <option value="eq">=</option>
+            <option value="ne">!=</option>
+            <option value="gt">&gt;</option>
+            <option value="gte">&gt;=</option>
+            <option value="lt">&lt;</option>
+            <option value="lte">&lt;=</option>
+            <option value="contains">contains</option>
+          </select>
+          <input id="filterValue" type="text" placeholder="Value" style="width:140px" />
+          <input id="sortField" type="text" placeholder="Sort field" style="width:120px" />
+          <select id="sortOrder">
+            <option value="asc">asc</option>
+            <option value="desc">desc</option>
+          </select>
+          <input id="limitInput" type="number" value="50" min="1" style="width:76px" />
+          <button class="secondary" onclick="loadDocuments()">Query</button>
+          <button onclick="openDocModal(null)">+ Store Document</button>
+        </div>
+        <div id="docsContainer"></div>
+      </section>
+
+      <section id="tab-stats" style="display:none">
+        <div class="card-grid" id="statsCards"></div>
+        <button onclick="runCompact()">Run Compaction Now</button>
+      </section>
+
+      <section id="tab-settings" style="display:none">
+        <div class="form-grid">
+          <label for="cfgSyncPolicy">Sync Policy</label>
+          <select id="cfgSyncPolicy">
+            <option value="always">always (fsync every write)</option>
+            <option value="batch">batch (fsync on batch/sync)</option>
+            <option value="periodic">periodic (fsync on interval)</option>
+            <option value="never">never (manual sync only)</option>
+          </select>
+
+          <label for="cfgSyncInterval">Sync Interval (ms)</label>
+          <input id="cfgSyncInterval" type="number" min="1" />
+
+          <label for="cfgMaxSegment">Max Segment Bytes</label>
+          <input id="cfgMaxSegment" type="number" min="256" />
+
+          <label for="cfgAutoCompact">Auto-Compact Threshold</label>
+          <input id="cfgAutoCompact" type="number" min="1" placeholder="blank = disabled" />
+
+          <div></div>
+          <div><button onclick="saveSettings()">Save & Apply Settings</button></div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <div id="docModal" class="modal-backdrop">
+    <div class="modal">
+      <div style="display:flex; justify-content:space-between; align-items:center">
+        <strong id="modalTitle">Store Document</strong>
+        <button class="secondary" onclick="closeDocModal()">Close</button>
+      </div>
+      <textarea id="docJsonInput" spellcheck="false"></textarea>
+      <div style="display:flex; justify-content:flex-end; gap:8px">
+        <button class="secondary" onclick="closeDocModal()">Cancel</button>
+        <button onclick="saveDocument()">Save Document</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    let state = {
+      databases: [],
+      activeDb: null,
+      collections: [],
+      activeCollection: null,
+      documents: [],
+      editingMode: "insert",
+    };
+
+    function toast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      setTimeout(() => el.classList.remove("show"), 2600);
+    }
+
+    function fmtBytes(bytes) {
+      if (bytes < 1024) return bytes + " B";
+      if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
+      return (bytes / (1024 * 1024)).toFixed(2) + " MB";
+    }
+
+    async function api(url, options = {}) {
+      const res = await fetch(url, {
+        headers: { "Content-Type": "application/json" },
+        ...options,
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Request failed");
+      return data;
+    }
+
+    function switchTab(name) {
+      document.querySelectorAll(".tab").forEach((t) => {
+        t.classList.toggle("active", t.dataset.tab === name);
+      });
+      ["data", "stats", "settings"].forEach((s) => {
+        document.getElementById("tab-" + s).style.display = s === name ? "block" : "none";
+      });
+    }
+
+    async function loadDatabases() {
+      const res = await api("/api/databases");
+      state.databases = res.databases;
+      if (!state.activeDb && state.databases.length > 0) {
+        state.activeDb = state.databases[0].path;
+      }
+      renderDatabases();
+    }
+
+    function renderDatabases() {
+      const list = document.getElementById("dbList");
+      list.innerHTML = "";
+      for (const db of state.databases) {
+        const item = document.createElement("div");
+        item.className = "list-item" + (db.path === state.activeDb ? " active" : "");
+        item.innerHTML = `<span class="name" title="${db.path}">${db.path}</span>
+          <button class="secondary" style="padding:2px 6px" onclick="event.stopPropagation(); closeDb('${db.path.replace(/\\/g, "\\\\")}')">×</button>`;
+        item.onclick = () => selectDb(db.path);
+        list.appendChild(item);
+      }
+      document.getElementById("activeDbLabel").textContent = state.activeDb || "None";
+    }
+
+    async function openDb() {
+      const input = document.getElementById("newDbPath");
+      const path = input.value.trim();
+      if (!path) return toast("Enter a database directory path");
+      try {
+        const opened = await api("/api/databases/open", {
+          method: "POST",
+          body: JSON.stringify({ path }),
+        });
+        input.value = "";
+        state.activeDb = opened.path;
+        await loadDatabases();
+        await refreshAll();
+        toast("Opened " + opened.path);
+      } catch (e) {
+        toast("Error: " + e.message);
+      }
+    }
+
+    async function closeDb(path) {
+      await api("/api/databases/close", {
+        method: "POST",
+        body: JSON.stringify({ path }),
+      });
+      if (state.activeDb === path) {
+        state.activeDb = null;
+        state.collections = [];
+        state.activeCollection = null;
+        state.documents = [];
+      }
+      await loadDatabases();
+      await refreshAll();
+    }
+
+    async function selectDb(path) {
+      state.activeDb = path;
+      state.activeCollection = null;
+      renderDatabases();
+      await refreshAll();
+    }
+
+    function createCollection() {
+      if (!state.activeDb) return toast("Open a database first");
+      const input = document.getElementById("newColName");
+      const name = input.value.trim();
+      if (!name) return;
+      if (!state.collections.includes(name)) state.collections.push(name);
+      state.activeCollection = name;
+      input.value = "";
+      renderCollections();
+      loadDocuments();
+    }
+
+    function renderCollections() {
+      const list = document.getElementById("colList");
+      list.innerHTML = "";
+      for (const col of state.collections) {
+        const item = document.createElement("div");
+        item.className = "list-item" + (col === state.activeCollection ? " active" : "");
+        item.innerHTML = `<span class="name">${col}</span>`;
+        item.onclick = () => {
+          state.activeCollection = col;
+          renderCollections();
+          loadDocuments();
+        };
+        list.appendChild(item);
+      }
+    }
+
+    async function refreshAll() {
+      if (!state.activeDb) {
+        renderCollections();
+        renderDocuments();
+        return;
+      }
+      const stats = await api("/api/stats?path=" + encodeURIComponent(state.activeDb));
+      for (const c of stats.collections) {
+        if (!state.collections.includes(c)) state.collections.push(c);
+      }
+      if (!state.activeCollection && state.collections.length > 0) {
+        state.activeCollection = state.collections[0];
+      }
+      renderCollections();
+
+      document.getElementById("pillKeys").textContent = stats.liveKeys;
+      document.getElementById("pillSize").textContent = fmtBytes(stats.fileSize);
+      document.getElementById("pillReclaim").textContent = fmtBytes(stats.reclaimableBytes);
+
+      document.getElementById("statsCards").innerHTML = `
+        <div class="card"><div class="label">Live Keys</div><div class="val">${stats.liveKeys}</div></div>
+        <div class="card"><div class="label">Collections</div><div class="val">${stats.collections.length}</div></div>
+        <div class="card"><div class="label">Total Disk Size</div><div class="val">${fmtBytes(stats.fileSize)}</div></div>
+        <div class="card"><div class="label">Live Data Bytes</div><div class="val">${fmtBytes(stats.liveBytes)}</div></div>
+        <div class="card"><div class="label">Reclaimable Bytes</div><div class="val" style="color:var(--warn)">${fmtBytes(stats.reclaimableBytes)}</div></div>
+      `;
+
+      const cfgRes = await api("/api/settings?path=" + encodeURIComponent(state.activeDb));
+      const s = cfgRes.settings;
+      document.getElementById("cfgSyncPolicy").value = s.syncPolicy;
+      document.getElementById("cfgSyncInterval").value = s.syncIntervalMs;
+      document.getElementById("cfgMaxSegment").value = s.maxSegmentBytes;
+      document.getElementById("cfgAutoCompact").value = s.autoCompactThreshold ?? "";
+
+      await loadDocuments();
+    }
+
+    async function loadDocuments() {
+      if (!state.activeDb || !state.activeCollection) {
+        state.documents = [];
+        renderDocuments();
+        return;
+      }
+      const params = new URLSearchParams({
+        path: state.activeDb,
+        collection: state.activeCollection,
+        field: document.getElementById("filterField").value.trim(),
+        op: document.getElementById("filterOp").value,
+        value: document.getElementById("filterValue").value.trim(),
+        sortField: document.getElementById("sortField").value.trim(),
+        sortOrder: document.getElementById("sortOrder").value,
+        limit: document.getElementById("limitInput").value || "50",
+      });
+      const res = await api("/api/documents?" + params.toString());
+      state.documents = res.documents;
+      renderDocuments();
+    }
+
+    function renderDocuments() {
+      const container = document.getElementById("docsContainer");
+      if (!state.activeDb) {
+        container.innerHTML = `<div class="empty">Open or add a database from the left sidebar to begin.</div>`;
+        return;
+      }
+      if (!state.activeCollection) {
+        container.innerHTML = `<div class="empty">Create or select a collection to view and store documents.</div>`;
+        return;
+      }
+      if (state.documents.length === 0) {
+        container.innerHTML = `<div class="empty">No documents found in "${state.activeCollection}". Click "+ Store Document" to add one.</div>`;
+        return;
+      }
+      let rows = "";
+      state.documents.forEach((doc, idx) => {
+        rows += `<tr>
+          <td style="width:220px; font-family:Consolas, monospace">${doc._id || ""}</td>
+          <td><pre>${JSON.stringify(doc, null, 2)}</pre></td>
+          <td style="width:150px">
+            <button class="secondary" onclick="openDocModal(${idx})">Edit</button>
+            <button class="danger" onclick="deleteDoc('${doc._id}')">Delete</button>
+          </td>
+        </tr>`;
+      });
+      container.innerHTML = `<table>
+        <thead><tr><th>_id</th><th>Document</th><th>Actions</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>`;
+    }
+
+    function openDocModal(index) {
+      if (!state.activeDb || !state.activeCollection) {
+        return toast("Select a database and collection first");
+      }
+      if (index === null) {
+        state.editingMode = "insert";
+        document.getElementById("modalTitle").textContent = "Store New Document";
+        document.getElementById("docJsonInput").value = JSON.stringify({ name: "Alice", age: 28 }, null, 2);
+      } else {
+        state.editingMode = "update";
+        document.getElementById("modalTitle").textContent = "Update Document";
+        document.getElementById("docJsonInput").value = JSON.stringify(state.documents[index], null, 2);
+      }
+      document.getElementById("docModal").classList.add("open");
+    }
+
+    function closeDocModal() {
+      document.getElementById("docModal").classList.remove("open");
+    }
+
+    async function saveDocument() {
+      try {
+        const doc = JSON.parse(document.getElementById("docJsonInput").value);
+        const method = state.editingMode === "insert" ? "POST" : "PUT";
+        await api("/api/documents", {
+          method,
+          body: JSON.stringify({
+            path: state.activeDb,
+            collection: state.activeCollection,
+            document: doc,
+          }),
+        });
+        closeDocModal();
+        await refreshAll();
+        toast(state.editingMode === "insert" ? "Document stored" : "Document updated");
+      } catch (e) {
+        toast("Error: " + e.message);
+      }
+    }
+
+    async function deleteDoc(id) {
+      await api("/api/documents", {
+        method: "DELETE",
+        body: JSON.stringify({
+          path: state.activeDb,
+          collection: state.activeCollection,
+          id,
+        }),
+      });
+      await refreshAll();
+      toast("Deleted " + id);
+    }
+
+    async function runCompact() {
+      if (!state.activeDb) return;
+      const res = await api("/api/compact", {
+        method: "POST",
+        body: JSON.stringify({ path: state.activeDb }),
+      });
+      await refreshAll();
+      toast(`Compacted (${res.recordsKept} records kept)`);
+    }
+
+    async function saveSettings() {
+      if (!state.activeDb) return toast("Open a database first");
+      const autoRaw = document.getElementById("cfgAutoCompact").value.trim();
+      const settings = {
+        syncPolicy: document.getElementById("cfgSyncPolicy").value,
+        syncIntervalMs: Number(document.getElementById("cfgSyncInterval").value) || 1000,
+        maxSegmentBytes: Number(document.getElementById("cfgMaxSegment").value) || 4194304,
+        autoCompactThreshold: autoRaw === "" ? null : Number(autoRaw),
+      };
+      await api("/api/settings", {
+        method: "PUT",
+        body: JSON.stringify({ path: state.activeDb, settings }),
+      });
+      await refreshAll();
+      toast("Settings saved & applied");
+    }
+
+    loadDatabases().then(refreshAll);
+  </script>
+</body>
+</html>

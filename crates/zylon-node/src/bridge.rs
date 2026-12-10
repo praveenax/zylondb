@@ -3,6 +3,7 @@ use std::{
     io::{self, ErrorKind},
 };
 
+use zylon_core::{SegmentedConfig, SyncPolicy};
 use zylon_index::{IndexDefinition, IndexError, IndexManager};
 use zylon_query::{Filter, Query, SortOrder, where_field};
 use zylon_storage::{Database, Document, Value};
@@ -54,6 +55,56 @@ pub struct NativeEngine {
 impl NativeEngine {
     pub fn open(path: &str) -> Result<Self, BridgeError> {
         let db = Database::open(path).map_err(|e| BridgeError::from_io(&e))?;
+        Ok(Self {
+            db: Some(db),
+            indexes: HashMap::new(),
+        })
+    }
+
+    pub fn open_with_config(path: &str, config_json: &str) -> Result<Self, BridgeError> {
+        let val = Value::from_json(config_json)
+            .map_err(|e| BridgeError::new("INVALID_INPUT", e.to_string()))?;
+        let mut config = SegmentedConfig::default();
+
+        if let Some(obj) = val.as_object() {
+            if let Some(max_bytes) = obj.get("maxSegmentBytes").and_then(Value::as_i64) {
+                if max_bytes > 0 {
+                    config.max_segment_bytes = max_bytes as u64;
+                }
+            }
+            if let Some(threshold) = obj.get("autoCompactThreshold") {
+                if threshold.is_null() {
+                    config.auto_compact_threshold = None;
+                } else if let Some(n) = threshold.as_i64() {
+                    if n > 0 {
+                        config.auto_compact_threshold = Some(n as usize);
+                    }
+                }
+            }
+            if let Some(policy) = obj.get("syncPolicy").and_then(Value::as_str) {
+                config.sync_policy = match policy {
+                    "always" => SyncPolicy::Always,
+                    "batch" => SyncPolicy::Batch,
+                    "never" => SyncPolicy::Never,
+                    "periodic" => {
+                        let ms = obj
+                            .get("syncIntervalMs")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(1000)
+                            .max(1) as u64;
+                        SyncPolicy::Periodic(std::time::Duration::from_millis(ms))
+                    }
+                    _ => {
+                        return Err(BridgeError::new(
+                            "INVALID_INPUT",
+                            format!("Unknown syncPolicy '{policy}'"),
+                        ))
+                    }
+                };
+            }
+        }
+
+        let db = Database::open_with_config(path, config).map_err(|e| BridgeError::from_io(&e))?;
         Ok(Self {
             db: Some(db),
             indexes: HashMap::new(),

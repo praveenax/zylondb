@@ -139,8 +139,8 @@ unsafe fn throw_js_error(env: NapiEnv, err: &BridgeError) -> NapiValue {
 }
 
 unsafe extern "C" fn js_open_database(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
-    let mut argc = 1usize;
-    let mut argv = [ptr::null_mut(); 1];
+    let mut argc = 2usize;
+    let mut argv = [ptr::null_mut(); 2];
     (api().get_cb_info)(
         env,
         info,
@@ -158,7 +158,16 @@ unsafe extern "C" fn js_open_database(env: NapiEnv, info: NapiCallbackInfo) -> N
         Err(err) => return throw_js_error(env, &err),
     };
 
-    let engine = match NativeEngine::open(&path) {
+    let engine = if argc >= 2 {
+        match read_js_string(env, argv[1]) {
+            Ok(cfg) if !cfg.is_empty() => NativeEngine::open_with_config(&path, &cfg),
+            _ => NativeEngine::open(&path),
+        }
+    } else {
+        NativeEngine::open(&path)
+    };
+
+    let engine = match engine {
         Ok(e) => e,
         Err(err) => return throw_js_error(env, &err),
     };

@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { ZylonError, type ZylonErrorCode } from "./errors.ts";
 
 interface NativeAddon {
-  openDatabase(path: string): number;
+  openDatabase(path: string, configJson?: string): number;
   closeDatabase(handle: number): void;
   dispatch(handle: number, op: string, payloadJson: string): string;
 }
@@ -42,9 +42,11 @@ function loadNativeAddon(): NativeAddon {
 
 const addon = loadNativeAddon();
 
-export function nativeOpen(path: string): number {
+export function nativeOpen(path: string, config?: Record<string, unknown>): number {
   try {
-    return addon.openDatabase(path);
+    return config
+      ? addon.openDatabase(path, JSON.stringify(config))
+      : addon.openDatabase(path);
   } catch (err) {
     const e = err as { code?: ZylonErrorCode; message?: string };
     throw new ZylonError(e.code ?? "NATIVE_ERROR", e.message ?? String(err));
