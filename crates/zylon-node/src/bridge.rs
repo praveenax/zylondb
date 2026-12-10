@@ -224,8 +224,8 @@ impl NativeEngine {
         let id = req_str(payload, "id")?;
         let db = self.db_mut()?;
         let col = db.collection(col_name).map_err(|e| BridgeError::from_io(&e))?;
-        match col.get(id).map_err(|e| BridgeError::from_io(&e))? {
-            Some(doc) => Ok(doc.to_json()),
+        match col.get_raw(id).map_err(|e| BridgeError::from_io(&e))? {
+            Some(raw_json) => Ok(raw_json),
             None => Ok("null".to_string()),
         }
     }

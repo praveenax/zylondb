@@ -12,10 +12,10 @@ use std::{
 };
 
 use crate::storage::{
-    BatchOp, CompactionStats, FILE_HEADER_SIZE, FILE_MAGIC, FILE_VERSION, OP_DELETE, OP_PUT,
-    OP_PUT_TTL, StorageStats, SyncPolicy, WriteBatch, compute_expires_at_ms, encode_record,
-    initialize_or_validate_header, is_expired, lock_exclusive, now_ms, read_record_value,
-    scan_records,
+    BatchOp, CompactionStats, DEFAULT_READ_CACHE_CAPACITY, FILE_HEADER_SIZE, FILE_MAGIC,
+    FILE_VERSION, OP_DELETE, OP_PUT, OP_PUT_TTL, ReadCache, StorageStats, SyncPolicy, WriteBatch,
+    compute_expires_at_ms, encode_record, initialize_or_validate_header, is_expired,
+    lock_exclusive, now_ms, read_record_value, read_record_value_with_buf, scan_records,
 };
 
 const DEFAULT_MAX_SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
@@ -55,10 +55,13 @@ struct EngineState {
     active_file: File,
     active_size: u64,
     sealed_ids: Vec<u64>,
+    sealed_files: HashMap<u64, File>,
     index: HashMap<Vec<u8>, SegmentedIndexEntry>,
     sync_policy: SyncPolicy,
     last_sync: Instant,
     dirty: bool,
+    read_buf: Vec<u8>,
+    cache: ReadCache,
 }
 
 impl EngineState {
@@ -98,8 +101,9 @@ impl EngineState {
         initialize_or_validate_header(&mut new_file)?;
         let new_size = new_file.metadata()?.len();
 
-        let _old_file = std::mem::replace(&mut self.active_file, new_file);
+        let old_file = std::mem::replace(&mut self.active_file, new_file);
         self.sealed_ids.push(old_id);
+        self.sealed_files.insert(old_id, old_file);
         self.active_id = new_id;
         self.active_size = new_size;
         self.dirty = false;
@@ -108,12 +112,19 @@ impl EngineState {
     }
 
     fn read_value(&mut self, entry: SegmentedIndexEntry, key: &[u8]) -> io::Result<String> {
-        if entry.segment_id == self.active_id {
-            read_record_value(&mut self.active_file, entry.offset, key)
+        let mut buf = std::mem::take(&mut self.read_buf);
+        let res = if entry.segment_id == self.active_id {
+            read_record_value_with_buf(&mut self.active_file, entry.offset, key, &mut buf)
+        } else if let Some(file) = self.sealed_files.get_mut(&entry.segment_id) {
+            read_record_value_with_buf(file, entry.offset, key, &mut buf)
         } else {
             let mut file = File::open(segment_path(&self.dir, entry.segment_id))?;
-            read_record_value(&mut file, entry.offset, key)
-        }
+            let r = read_record_value_with_buf(&mut file, entry.offset, key, &mut buf);
+            self.sealed_files.insert(entry.segment_id, file);
+            r
+        };
+        self.read_buf = buf;
+        res
     }
 }
 
@@ -158,10 +169,12 @@ impl SegmentedStorageEngine {
         let sealed_ids = segment_ids[..segment_ids.len() - 1].to_vec();
         let mut index = HashMap::new();
 
+        let mut sealed_files = HashMap::with_capacity(sealed_ids.len());
         for &seg_id in &sealed_ids {
             let mut file = File::open(segment_path(&dir, seg_id))?;
             initialize_or_validate_header(&mut file)?;
             recover_segment(&mut file, seg_id, false, &mut index)?;
+            sealed_files.insert(seg_id, file);
         }
 
         let mut active_file = OpenOptions::new()
@@ -178,10 +191,13 @@ impl SegmentedStorageEngine {
             active_file,
             active_size,
             sealed_ids,
+            sealed_files,
             index,
             sync_policy: config.sync_policy,
             last_sync: Instant::now(),
             dirty: false,
+            read_buf: Vec::new(),
+            cache: ReadCache::new(DEFAULT_READ_CACHE_CAPACITY),
         }));
 
         Ok(Self {
@@ -234,6 +250,7 @@ impl SegmentedStorageEngine {
             state.maybe_sync(false)?;
 
             let segment_id = state.active_id;
+            state.cache.invalidate(key);
             match operation {
                 OP_PUT | OP_PUT_TTL => {
                     state.index.insert(
@@ -323,6 +340,7 @@ impl SegmentedStorageEngine {
             for (op, offset, record_size, expires_at_ms) in staged {
                 match op {
                     BatchOp::Put { key, .. } => {
+                        state.cache.invalidate(key.as_bytes());
                         state.index.insert(
                             key.as_bytes().to_vec(),
                             SegmentedIndexEntry {
@@ -334,6 +352,7 @@ impl SegmentedStorageEngine {
                         );
                     }
                     BatchOp::Delete { key } => {
+                        state.cache.invalidate(key.as_bytes());
                         state.index.remove(key.as_bytes());
                     }
                 }
@@ -355,11 +374,19 @@ impl SegmentedStorageEngine {
         let Some(&entry) = state.index.get(key.as_bytes()) else {
             return Ok(None);
         };
-        if is_expired(entry.expires_at_ms, now_ms()) {
+        let now = now_ms();
+        if is_expired(entry.expires_at_ms, now) {
             state.index.remove(key.as_bytes());
+            state.cache.invalidate(key.as_bytes());
             return Ok(None);
         }
+        if let Some(cached) = state.cache.get(key.as_bytes(), now) {
+            return Ok(Some(cached.to_string()));
+        }
         let value = state.read_value(entry, key.as_bytes())?;
+        state
+            .cache
+            .insert(key.as_bytes().to_vec(), value.clone(), entry.expires_at_ms);
         Ok(Some(value))
     }
 
@@ -670,12 +697,17 @@ fn run_sealed_compaction(state_arc: &Arc<Mutex<EngineState>>) -> io::Result<Comp
     }
 
     for &seg_id in &target_segments {
+        state.sealed_files.remove(&seg_id);
         let _ = fs::remove_file(segment_path(&dir, seg_id));
     }
     state.sealed_ids.retain(|id| !target_set.contains(id));
 
     if records_kept > 0 {
-        fs::rename(&temp_path, segment_path(&dir, compacted_id))?;
+        let compacted_path = segment_path(&dir, compacted_id);
+        fs::rename(&temp_path, &compacted_path)?;
+        if let Ok(file) = File::open(&compacted_path) {
+            state.sealed_files.insert(compacted_id, file);
+        }
         state.sealed_ids.push(compacted_id);
         state.sealed_ids.sort_unstable();
     } else {

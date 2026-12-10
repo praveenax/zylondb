@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -189,6 +189,69 @@ impl WriteBatch {
     }
 }
 
+pub(crate) const DEFAULT_READ_CACHE_CAPACITY: usize = 1024;
+
+#[derive(Debug, Clone)]
+pub(crate) struct ReadCache {
+    capacity: usize,
+    entries: HashMap<Vec<u8>, (String, Option<u64>)>,
+    order: VecDeque<Vec<u8>>,
+}
+
+impl ReadCache {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: HashMap::with_capacity(capacity.min(1024)),
+            order: VecDeque::with_capacity(capacity.min(1024)),
+        }
+    }
+
+    pub(crate) fn get(&mut self, key: &[u8], now: u64) -> Option<&str> {
+        if self.capacity == 0 {
+            return None;
+        }
+        let expired = self
+            .entries
+            .get(key)
+            .is_some_and(|(_, exp)| is_expired(*exp, now));
+        if expired {
+            self.entries.remove(key);
+            return None;
+        }
+        self.entries.get(key).map(|(val, _)| val.as_str())
+    }
+
+    pub(crate) fn insert(&mut self, key: Vec<u8>, value: String, expires_at_ms: Option<u64>) {
+        if self.capacity == 0 {
+            return;
+        }
+        if self.entries.contains_key(&key) {
+            self.entries.insert(key, (value, expires_at_ms));
+            return;
+        }
+        while self.entries.len() >= self.capacity {
+            match self.order.pop_front() {
+                Some(oldest) => {
+                    self.entries.remove(&oldest);
+                }
+                None => break,
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, (value, expires_at_ms));
+    }
+
+    pub(crate) fn invalidate(&mut self, key: &[u8]) {
+        self.entries.remove(key);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+}
+
 pub struct StorageEngine {
     path: PathBuf,
     file: Option<File>,
@@ -196,6 +259,8 @@ pub struct StorageEngine {
     sync_policy: SyncPolicy,
     last_sync: Instant,
     dirty: bool,
+    read_buf: Vec<u8>,
+    cache: ReadCache,
 }
 
 impl StorageEngine {
@@ -237,6 +302,8 @@ impl StorageEngine {
             sync_policy,
             last_sync: Instant::now(),
             dirty: false,
+            read_buf: Vec::new(),
+            cache: ReadCache::new(DEFAULT_READ_CACHE_CAPACITY),
         })
     }
 
@@ -307,6 +374,7 @@ impl StorageEngine {
     pub fn put(&mut self, key: &str, value: &str) -> io::Result<()> {
         let entry = self.append(OP_PUT, key.as_bytes(), value.as_bytes(), None)?;
         self.index.insert(key.as_bytes().to_vec(), entry);
+        self.cache.invalidate(key.as_bytes());
         Ok(())
     }
 
@@ -319,6 +387,7 @@ impl StorageEngine {
             Some(expires_at_ms),
         )?;
         self.index.insert(key.as_bytes().to_vec(), entry);
+        self.cache.invalidate(key.as_bytes());
         Ok(())
     }
 
@@ -327,18 +396,35 @@ impl StorageEngine {
             return Ok(None);
         };
 
-        if is_expired(entry.expires_at_ms, now_ms()) {
+        let now = now_ms();
+        if is_expired(entry.expires_at_ms, now) {
             self.index.remove(key.as_bytes());
+            self.cache.invalidate(key.as_bytes());
             return Ok(None);
         }
 
-        let value = read_record_value(self.file_mut(), entry.offset, key.as_bytes())?;
+        if let Some(cached) = self.cache.get(key.as_bytes(), now) {
+            return Ok(Some(cached.to_string()));
+        }
+
+        let mut file = self.file.take().expect("storage file handle is open");
+        let res = read_record_value_with_buf(
+            &mut file,
+            entry.offset,
+            key.as_bytes(),
+            &mut self.read_buf,
+        );
+        self.file = Some(file);
+        let value = res?;
+        self.cache
+            .insert(key.as_bytes().to_vec(), value.clone(), entry.expires_at_ms);
         Ok(Some(value))
     }
 
     pub fn delete(&mut self, key: &str) -> io::Result<()> {
         self.append(OP_DELETE, key.as_bytes(), &[], None)?;
         self.index.remove(key.as_bytes());
+        self.cache.invalidate(key.as_bytes());
         Ok(())
     }
 
@@ -540,6 +626,7 @@ impl StorageEngine {
         for (op, offset, record_size, expires_at_ms) in staged_entries {
             match op {
                 BatchOp::Put { key, .. } => {
+                    self.cache.invalidate(key.as_bytes());
                     self.index.insert(
                         key.as_bytes().to_vec(),
                         IndexEntry {
@@ -550,6 +637,7 @@ impl StorageEngine {
                     );
                 }
                 BatchOp::Delete { key } => {
+                    self.cache.invalidate(key.as_bytes());
                     self.index.remove(key.as_bytes());
                 }
             }
@@ -608,6 +696,7 @@ impl StorageEngine {
         lock_exclusive(&new_file)?;
         self.file = Some(new_file);
         self.index = new_index;
+        self.cache.clear();
         self.dirty = false;
         self.last_sync = Instant::now();
 
@@ -747,10 +836,18 @@ pub(crate) fn read_record_value(
     offset: u64,
     expected_key: &[u8],
 ) -> io::Result<String> {
-    file.seek(SeekFrom::Start(offset))?;
+    let mut buf = Vec::new();
+    read_record_value_with_buf(file, offset, expected_key, &mut buf)
+}
 
+pub(crate) fn read_record_value_with_buf(
+    file: &mut File,
+    offset: u64,
+    expected_key: &[u8],
+    buf: &mut Vec<u8>,
+) -> io::Result<String> {
     let mut header = [0u8; RECORD_HEADER_SIZE as usize];
-    file.read_exact(&mut header)?;
+    read_exact_at(file, offset, &mut header)?;
 
     let size = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
     if !(9..=MAX_RECORD_SIZE).contains(&size) {
@@ -761,10 +858,11 @@ pub(crate) fn read_record_value(
     }
 
     let checksum = u32::from_le_bytes(header[4..8].try_into().unwrap());
-    let mut payload = vec![0u8; size];
-    file.read_exact(&mut payload)?;
+    buf.resize(size, 0);
+    read_exact_at(file, offset + RECORD_HEADER_SIZE, &mut buf[..size])?;
 
-    if crc32fast::hash(&payload) != checksum {
+    let payload = &buf[..size];
+    if crc32fast::hash(payload) != checksum {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             "Indexed record checksum mismatch",
@@ -804,6 +902,46 @@ pub(crate) fn read_record_value(
 
     String::from_utf8(payload[meta_len + key_len..].to_vec())
         .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
+}
+
+fn read_exact_at(file: &mut File, mut offset: u64, mut dst: &mut [u8]) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !dst.is_empty() {
+            let n = file.seek_read(dst, offset)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            offset += n as u64;
+            dst = &mut dst[n..];
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        while !dst.is_empty() {
+            let n = file.read_at(dst, offset)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            offset += n as u64;
+            dst = &mut dst[n..];
+        }
+        Ok(())
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(dst)
+    }
 }
 
 pub(crate) fn lock_exclusive(file: &File) -> io::Result<()> {

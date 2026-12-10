@@ -169,13 +169,18 @@ impl<'a> Collection<'a> {
     }
 
     pub fn get(&self, id: &str) -> io::Result<Option<Document>> {
-        let key = self.doc_key(id)?;
-        let Some(raw) = self.engine.get(&key)? else {
+        let Some(raw) = self.get_raw(id)? else {
             return Ok(None);
         };
         let doc = Document::from_json(&raw)
             .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?;
         Ok(Some(doc))
+    }
+
+    /// Return the stored JSON string directly without parsing into a `Document`.
+    pub fn get_raw(&self, id: &str) -> io::Result<Option<String>> {
+        let key = self.doc_key(id)?;
+        self.engine.get(&key)
     }
 
     /// Load a document by `id`, apply `mutator`, validate against any schema, and persist.

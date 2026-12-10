@@ -4,19 +4,58 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ZylonDB Studio</title>
+  <meta name="color-scheme" content="light dark" />
+  <script>
+    try {
+      const savedTheme = localStorage.getItem("zylondb-studio-theme");
+      document.documentElement.dataset.theme = savedTheme ||
+        (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    } catch {
+      document.documentElement.dataset.theme = "light";
+    }
+  </script>
   <style>
     :root {
-      --bg: #0f172a;
-      --panel: #1e293b;
-      --panel-2: #273449;
-      --border: #334155;
-      --text: #f1f5f9;
-      --muted: #94a3b8;
-      --accent: #38bdf8;
-      --accent-hover: #0ea5e9;
-      --success: #34d399;
-      --danger: #f87171;
-      --warn: #fbbf24;
+      color-scheme: light;
+      --bg: #f4f7fa;
+      --panel: #ffffff;
+      --panel-2: #edf2f6;
+      --border: #d7e0e8;
+      --text: #1a2735;
+      --muted: #627487;
+      --accent: #087e8b;
+      --accent-hover: #066b76;
+      --accent-contrast: #ffffff;
+      --accent-soft: #e3f4f4;
+      --accent-border: #acdadd;
+      --success: #147a58;
+      --danger: #b93838;
+      --danger-soft: #fceceb;
+      --danger-border: #f1c8c5;
+      --warn: #946000;
+      --overlay: rgba(20, 32, 45, 0.42);
+      --shadow: 0 12px 36px rgba(23, 42, 58, 0.16);
+    }
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #0c1420;
+      --panel: #121e2c;
+      --panel-2: #1a2939;
+      --border: #2b3b4d;
+      --text: #e6edf4;
+      --muted: #9aabbd;
+      --accent: #56c5c2;
+      --accent-hover: #78d6d1;
+      --accent-contrast: #092422;
+      --accent-soft: #153638;
+      --accent-border: #285457;
+      --success: #55c99a;
+      --danger: #ff8882;
+      --danger-soft: #3a2528;
+      --danger-border: #694044;
+      --warn: #f1c46c;
+      --overlay: rgba(2, 8, 16, 0.76);
+      --shadow: 0 16px 44px rgba(0, 0, 0, 0.36);
     }
     * { box-sizing: border-box; }
     body {
@@ -27,6 +66,7 @@
       display: flex;
       height: 100vh;
       overflow: hidden;
+      transition: background-color 160ms ease, color 160ms ease;
     }
     aside {
       width: 280px;
@@ -60,36 +100,43 @@
       background: var(--bg);
       color: var(--text);
       border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 7px 10px;
+      border-radius: 7px;
+      padding: 8px 10px;
       font-size: 13px;
       font-family: inherit;
     }
-    input:focus, select:focus, textarea:focus {
-      outline: none;
+    input:focus-visible, select:focus-visible, textarea:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
       border-color: var(--accent);
     }
     button {
       background: var(--accent);
-      color: #082f49;
+      color: var(--accent-contrast);
       border: none;
-      border-radius: 6px;
-      padding: 7px 12px;
+      border-radius: 7px;
+      padding: 8px 12px;
       font-size: 13px;
       font-weight: 600;
       cursor: pointer;
+      transition: background-color 140ms ease, transform 140ms ease, box-shadow 140ms ease;
     }
-    button:hover { background: var(--accent-hover); }
+    button:hover { background: var(--accent-hover); transform: translateY(-1px); }
+    button:active { transform: translateY(0); }
+    button:focus-visible, .tab:focus-visible, .list-item:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
     button.secondary {
       background: var(--panel-2);
       color: var(--text);
       border: 1px solid var(--border);
     }
-    button.secondary:hover { background: #334155; }
+    button.secondary:hover { background: var(--accent-soft); border-color: var(--accent-border); }
     button.danger {
-      background: rgba(248, 113, 113, 0.16);
+      background: var(--danger-soft);
       color: var(--danger);
-      border: 1px solid rgba(248, 113, 113, 0.35);
+      border: 1px solid var(--danger-border);
     }
     .list { display: flex; flex-direction: column; gap: 4px; }
     .list-item {
@@ -105,8 +152,8 @@
     }
     .list-item:hover { background: var(--panel-2); }
     .list-item.active {
-      background: rgba(56, 189, 248, 0.14);
-      border-color: rgba(56, 189, 248, 0.4);
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
       color: var(--accent);
     }
     .list-item .name {
@@ -132,6 +179,7 @@
     .db-path { font-size: 13px; color: var(--muted); }
     .db-path strong { color: var(--text); }
     .pills { display: flex; gap: 8px; align-items: center; }
+    .pills button { white-space: nowrap; }
     .pill {
       background: var(--bg);
       border: 1px solid var(--border);
@@ -223,7 +271,7 @@
     .modal-backdrop {
       position: fixed;
       inset: 0;
-      background: rgba(2, 6, 23, 0.72);
+      background: var(--overlay);
       display: none;
       align-items: center;
       justify-content: center;
@@ -240,6 +288,7 @@
       display: flex;
       flex-direction: column;
       gap: 12px;
+      box-shadow: var(--shadow);
     }
     .modal textarea { width: 100%; min-height: 210px; font-family: Consolas, monospace; }
     .toast {
@@ -261,6 +310,15 @@
       background: var(--panel);
       border: 1px dashed var(--border);
       border-radius: 8px;
+    }
+    @media (max-width: 900px) {
+      aside { width: 240px; padding: 12px; }
+      header { padding: 10px 14px; }
+      .pills { flex-wrap: wrap; justify-content: flex-end; }
+      .content { padding: 14px; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition-duration: 0.01ms !important; }
     }
   </style>
 </head>
@@ -305,6 +363,7 @@
         <div class="pill">Keys: <strong id="pillKeys">0</strong></div>
         <div class="pill">Size: <strong id="pillSize">0 B</strong></div>
         <div class="pill">Reclaimable: <strong id="pillReclaim">0 B</strong></div>
+        <button id="themeToggle" class="secondary" type="button" aria-pressed="false" onclick="toggleTheme()">☾ Dark mode</button>
         <button class="secondary" onclick="refreshAll()">Refresh</button>
         <button onclick="runCompact()">Compact</button>
       </div>
@@ -431,6 +490,21 @@
       documents: [],
       editingMode: "insert",
     };
+
+    function updateThemeButton() {
+      const isDark = document.documentElement.dataset.theme === "dark";
+      const button = document.getElementById("themeToggle");
+      button.textContent = isDark ? "☀ Light mode" : "☾ Dark mode";
+      button.setAttribute("aria-label", isDark ? "Switch to light mode" : "Switch to dark mode");
+      button.setAttribute("aria-pressed", String(isDark));
+    }
+
+    function toggleTheme() {
+      const theme = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+      document.documentElement.dataset.theme = theme;
+      try { localStorage.setItem("zylondb-studio-theme", theme); } catch { /* Theme still applies for this session. */ }
+      updateThemeButton();
+    }
 
     function toast(msg) {
       const el = document.getElementById("toast");
@@ -838,6 +912,7 @@ npx zylondb-mcp`;
       toast("Settings saved & applied");
     }
 
+    updateThemeButton();
     loadDatabases().then(refreshAll);
   </script>
 </body>
