@@ -24,5 +24,9 @@
     "prepublishOnly": "npm run build",
     "test": "node --test ./test/zylondb.test.ts"
   },
+  "devDependencies": {
+    "@types/node": "^20.19.43",
+    "typescript": "^7.0.2"
+  },
   "license": "MIT"
 }
