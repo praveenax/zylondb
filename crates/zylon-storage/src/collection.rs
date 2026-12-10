@@ -183,6 +183,32 @@ impl<'a> Collection<'a> {
         self.engine.get(&key)
     }
 
+    /// Batch-fetch multiple documents by ID under a single storage lock.
+    pub fn get_many<S: AsRef<str>>(&self, ids: &[S]) -> io::Result<Vec<Option<Document>>> {
+        let raw_list = self.get_many_raw(ids)?;
+        let mut docs = Vec::with_capacity(raw_list.len());
+        for raw_opt in raw_list {
+            match raw_opt {
+                Some(raw) => {
+                    let doc = Document::from_json(&raw)
+                        .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?;
+                    docs.push(Some(doc));
+                }
+                None => docs.push(None),
+            }
+        }
+        Ok(docs)
+    }
+
+    /// Batch-fetch raw JSON strings for multiple document IDs under a single storage lock.
+    pub fn get_many_raw<S: AsRef<str>>(&self, ids: &[S]) -> io::Result<Vec<Option<String>>> {
+        let mut keys = Vec::with_capacity(ids.len());
+        for id in ids {
+            keys.push(self.doc_key(id.as_ref())?);
+        }
+        self.engine.get_many(&keys)
+    }
+
     /// Load a document by `id`, apply `mutator`, validate against any schema, and persist.
     pub fn update(
         &mut self,

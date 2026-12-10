@@ -154,13 +154,11 @@ impl Query {
         let candidates = match (indexes, &self.filter) {
             (Some(idx_mgr), Some(filter)) => {
                 if let Some(ids) = try_index_candidates(idx_mgr, filter) {
-                    let mut docs = Vec::with_capacity(ids.len());
-                    for id in ids {
-                        if let Some(doc) = collection.get(&id)? {
-                            docs.push(doc);
-                        }
-                    }
-                    docs
+                    collection
+                        .get_many(&ids)?
+                        .into_iter()
+                        .flatten()
+                        .collect()
                 } else {
                     collection.all()?
                 }
@@ -225,33 +223,66 @@ impl Query {
         let mut docs = Vec::with_capacity(limit.min(256));
         let mut skipped = 0usize;
         let mut cursor_seen = self.after_cursor.is_none();
+        let filter_matches_all_indexed = is_single_field_filter(filter, &sort.field);
 
-        'range: for (_, ids) in entries {
-            // Keep IDs ascending for equal index keys, matching the stable sort order
-            // of the previous candidate path.
-            for id in ids {
-                let Some(doc) = collection.get(id)? else {
-                    continue;
-                };
-                if !self.matches(&doc) {
-                    continue;
-                }
+        if cursor_seen && filter_matches_all_indexed {
+            let mut batch_ids: Vec<&str> = Vec::with_capacity(limit.min(256));
+            let mut entries_iter = entries.into_iter().flat_map(|(_, ids)| ids.iter().map(String::as_str));
 
-                if !cursor_seen {
-                    if doc.id() == self.after_cursor.as_deref() {
-                        cursor_seen = true;
+            while docs.len() < limit {
+                let needed = limit - docs.len();
+                batch_ids.clear();
+                for id in entries_iter.by_ref() {
+                    if skipped < self.offset {
+                        skipped += 1;
+                        continue;
                     }
-                    continue;
+                    batch_ids.push(id);
+                    if batch_ids.len() == needed {
+                        break;
+                    }
                 }
-
-                if skipped < self.offset {
-                    skipped += 1;
-                    continue;
+                if batch_ids.is_empty() {
+                    break;
                 }
+                for doc in collection.get_many(&batch_ids)?.into_iter().flatten() {
+                    docs.push(doc);
+                }
+            }
+        } else {
+            let chunk_size = limit.saturating_add(self.offset).clamp(16, 128);
+            let mut chunk_ids: Vec<&str> = Vec::with_capacity(chunk_size);
+            let mut entries_iter = entries.into_iter().flat_map(|(_, ids)| ids.iter().map(String::as_str));
 
-                docs.push(doc);
-                if docs.len() == limit {
-                    break 'range;
+            'range: loop {
+                chunk_ids.clear();
+                for id in entries_iter.by_ref() {
+                    chunk_ids.push(id);
+                    if chunk_ids.len() == chunk_size {
+                        break;
+                    }
+                }
+                if chunk_ids.is_empty() {
+                    break;
+                }
+                for doc in collection.get_many(&chunk_ids)?.into_iter().flatten() {
+                    if !self.matches(&doc) {
+                        continue;
+                    }
+                    if !cursor_seen {
+                        if doc.id() == self.after_cursor.as_deref() {
+                            cursor_seen = true;
+                        }
+                        continue;
+                    }
+                    if skipped < self.offset {
+                        skipped += 1;
+                        continue;
+                    }
+                    docs.push(doc);
+                    if docs.len() == limit {
+                        break 'range;
+                    }
                 }
             }
         }
@@ -490,4 +521,14 @@ fn project_doc(doc: &Document, fields: &[String]) -> Document {
         }
     }
     projected
+}
+
+fn is_single_field_filter(filter: &Filter, field: &str) -> bool {
+    match filter {
+        Filter::Field { field: f, .. } => f == field,
+        Filter::And(branches) => {
+            branches.len() == 1 && is_single_field_filter(&branches[0], field)
+        }
+        _ => false,
+    }
 }

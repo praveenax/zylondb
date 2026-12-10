@@ -390,6 +390,38 @@ impl SegmentedStorageEngine {
         Ok(Some(value))
     }
 
+    /// Fetch multiple keys under a single lock acquisition, reusing the read buffer and cache.
+    pub fn get_many<S: AsRef<str>>(&self, keys: &[S]) -> io::Result<Vec<Option<String>>> {
+        let mut state = self.state.lock().expect("engine mutex poisoned");
+        let now = now_ms();
+        let mut results = Vec::with_capacity(keys.len());
+
+        for key_ref in keys {
+            let key = key_ref.as_ref();
+            let Some(&entry) = state.index.get(key.as_bytes()) else {
+                results.push(None);
+                continue;
+            };
+            if is_expired(entry.expires_at_ms, now) {
+                state.index.remove(key.as_bytes());
+                state.cache.invalidate(key.as_bytes());
+                results.push(None);
+                continue;
+            }
+            if let Some(cached) = state.cache.get(key.as_bytes(), now) {
+                results.push(Some(cached.to_string()));
+                continue;
+            }
+            let value = state.read_value(entry, key.as_bytes())?;
+            state
+                .cache
+                .insert(key.as_bytes().to_vec(), value.clone(), entry.expires_at_ms);
+            results.push(Some(value));
+        }
+
+        Ok(results)
+    }
+
     pub fn contains_key(&self, key: &str) -> bool {
         let state = self.state.lock().expect("engine mutex poisoned");
         let now = now_ms();
