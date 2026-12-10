@@ -1,0 +1,14 @@
+[package]
+name = "zylon-ffi"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "C-ABI FFI bindings for ZylonDB (Python, Go, C/C++, .NET)"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+zylon-node = { path = "../zylon-node" }
+zylon-storage = { path = "../zylon-storage" }
