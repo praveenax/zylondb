@@ -33,12 +33,17 @@ async function measure(name: string, count: number, operation: Operation): Promi
 async function runZylon(dir: string, users: User[], queryCount: number, hotReadCount: number): Promise<number> {
   const db = await ZylonDB.open(dir, { syncPolicy: "always" });
   const collection = db.collection<User>("users");
+  const bulkCollection = db.collection<User>("bulk_users");
   await collection.createIndex({ name: "idx_age", fields: ["age"], kind: "btree" });
 
   console.log("\nZylonDB (TypeScript SDK + Rust addon; syncPolicy=always)");
   await measure("insert", users.length, async (i) => {
     await collection.insert(users[i]);
   });
+
+  const bulkStarted = performance.now();
+  await bulkCollection.insertMany(users);
+  reportBulk("insertMany (one batch)", users.length, performance.now() - bulkStarted);
 
   const ids = users.map((user) => user._id);
   await measure("get (point lookup)", ids.length, async (i) => {
@@ -58,8 +63,9 @@ async function runZylon(dir: string, users: User[], queryCount: number, hotReadC
   });
 
   const count = await collection.count();
+  const bulkCount = await bulkCollection.count();
   await db.close();
-  return count + queryResultCount;
+  return count + bulkCount + queryResultCount;
 }
 
 function runSqlite(path: string, users: User[], queryCount: number, hotReadCount: number): number {
@@ -67,6 +73,7 @@ function runSqlite(path: string, users: User[], queryCount: number, hotReadCount
   db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");
   db.exec("CREATE TABLE users (id TEXT PRIMARY KEY, doc TEXT NOT NULL);");
   db.exec("CREATE INDEX idx_age ON users(json_extract(doc, '$.age'));");
+  db.exec("CREATE TABLE bulk_users (id TEXT PRIMARY KEY, doc TEXT NOT NULL);");
 
   const insert = db.prepare("INSERT INTO users (id, doc) VALUES (?, ?)");
   const get = db.prepare("SELECT doc FROM users WHERE id = ?");
@@ -84,6 +91,18 @@ function runSqlite(path: string, users: User[], queryCount: number, hotReadCount
     insertLatencies.push(performance.now() - opStarted);
   }
   report("insert", insertLatencies, performance.now() - started);
+
+  const bulkInsert = db.prepare("INSERT INTO bulk_users (id, doc) VALUES (?, ?)");
+  started = performance.now();
+  db.exec("BEGIN;");
+  try {
+    for (const user of users) bulkInsert.run(user._id, JSON.stringify(user));
+    db.exec("COMMIT;");
+  } catch (error) {
+    db.exec("ROLLBACK;");
+    throw error;
+  }
+  reportBulk("insertMany (one transaction)", users.length, performance.now() - started);
 
   const getLatencies: number[] = [];
   started = performance.now();
@@ -120,8 +139,15 @@ function runSqlite(path: string, users: User[], queryCount: number, hotReadCount
   report("indexed range query (limit 10)", queryLatencies, performance.now() - started);
 
   const count = Number(db.prepare("SELECT COUNT(*) AS count FROM users").get()?.count ?? 0);
+  const bulkCount = Number(db.prepare("SELECT COUNT(*) AS count FROM bulk_users").get()?.count ?? 0);
   db.close();
-  return count + queryResultCount;
+  return count + bulkCount + queryResultCount;
+}
+
+function reportBulk(name: string, count: number, elapsedMs: number): void {
+  console.log(
+    `${name.padEnd(28)} ${((count / elapsedMs) * 1000).toFixed(0).padStart(8)} docs/s | ${count} docs in ${elapsedMs.toFixed(3)} ms`
+  );
 }
 
 function report(name: string, latencies: number[], totalMs: number): void {

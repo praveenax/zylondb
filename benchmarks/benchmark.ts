@@ -43,6 +43,22 @@ async function main(): Promise<void> {
     }
     report("insert", insertLatencies, performance.now() - insertStart);
 
+    // Compare the same record count using the bulk-write path. One insertMany
+    // call encodes the records together and syncs the batch once.
+    const bulkUsers = db.collection<{ _id?: string; name: string; age: number }>("bulk-users");
+    const bulkDocs = Array.from({ length: count }, (_, i) => ({
+      name: `Bulk-User-${i}`,
+      age: 18 + (i % 50),
+    }));
+    const bulkStart = performance.now();
+    const bulkCallStart = performance.now();
+    await bulkUsers.insertMany(bulkDocs);
+    const bulkCallMs = performance.now() - bulkCallStart;
+    const bulkTotalMs = performance.now() - bulkStart;
+    console.log(
+      `${"insertMany".padEnd(24)} | ${((count / bulkTotalMs) * 1000).toFixed(0).padStart(7)} ops/s | ${count} docs in ${bulkTotalMs.toFixed(3)}ms | call ${bulkCallMs.toFixed(3)}ms`
+    );
+
     // 2. Point lookups
     const getLatencies: number[] = [];
     const getStart = performance.now();
