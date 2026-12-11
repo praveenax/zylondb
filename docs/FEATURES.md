@@ -114,3 +114,23 @@ This checklist tracks implemented capabilities and planned features across the Z
 - [ ] Native TLS / mTLS (`--tls-cert`, `--tls-key`, `--tls-ca`) for `zylondb-mcp` Streamable HTTP and `zylondb-mcp-proxy`
 - [ ] Key material zeroization (`zeroize`) on drop and optional `cache_decrypted: false` mode on `ReadCache`
 - [ ] Crypto-shredding support via per-tenant/per-record key destruction alongside TTL and `delete`
+
+## 9. ZylonDB Studio / Dev Studio (`packages/zylondb-gui`) (Planned)
+
+### Query Workbench & Index Management
+- [ ] Visual query builder (`eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `in`, `contains`, `sort`, `limit`/`offset`), raw aggregation mode, and saved queries per database
+- [ ] Indexes tab to inspect/create B-Tree, Hash, Compound, and Unique indexes (`createIndex`) and view `EXPLAIN` execution metrics
+
+### Data Explorer, Import/Export & Schema Tooling
+- [ ] Table + JSON tree/diff view showing `_id`, `_version`, and live TTL expiration countdowns (`ttl(id)`)
+- [ ] Bulk JSON / NDJSON / CSV import (`insertMany`), collection export, and one-click `export_backup` snapshots
+- [ ] Interactive `SchemaValidator` editor and pre-write document validation preview
+
+### Live MCP Service & Multi-Agent Monitoring
+- [ ] Optional **Connect to `zylondb-mcp`** mode (Streamable HTTP + bearer token) so Studio can inspect live databases alongside running AI agents without file-lock conflicts
+- [ ] Live SSE activity feed showing agent operations, `_version` conflict events, and WAL segment/compaction trends
+
+### Vector Graph, Security & Ergonomics
+- [ ] Interactive vector graph explorer (`traverse` node-edge canvas, `similarTo` search playground, edge weights & `validFrom`/`validTo` timeline)
+- [ ] Passphrase unlock prompt, `rekey` status UI, and click-to-reveal masking for `encrypted: true` fields
+- [ ] Cross-platform `zylondb studio` launcher (Windows, macOS, Linux), embedded REPL pane, and keyboard shortcuts (`Ctrl+Enter`)
