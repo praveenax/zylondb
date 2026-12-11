@@ -15,6 +15,15 @@ pnpm-debug.log*
 # napi-rs native builds
 *.node
 
+# Python builds & staged native libs
+__pycache__/
+*.pyc
+build/
+*.egg-info/
+packages/zylondb-py/zylondb/native/*.dll
+packages/zylondb-py/zylondb/native/*.so
+packages/zylondb-py/zylondb/native/*.dylib
+
 # Logs and local env
 *.log
 .env

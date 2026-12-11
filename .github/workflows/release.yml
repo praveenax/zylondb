@@ -21,21 +21,33 @@ jobs:
             arch: x64
             target: x86_64-pc-windows-msvc
             artifact: target/x86_64-pc-windows-msvc/release/zylon_node.dll
+            ffi_artifact: target/x86_64-pc-windows-msvc/release/zylon_ffi.dll
+            ffi_name: zylon_ffi.dll
+            wheel_plat: win_amd64
           - os: ubuntu-latest
             platform: linux
             arch: x64
             target: x86_64-unknown-linux-gnu
             artifact: target/x86_64-unknown-linux-gnu/release/libzylon_node.so
+            ffi_artifact: target/x86_64-unknown-linux-gnu/release/libzylon_ffi.so
+            ffi_name: libzylon_ffi.so
+            wheel_plat: manylinux_2_28_x86_64
           - os: macos-latest
             platform: darwin
             arch: arm64
             target: aarch64-apple-darwin
             artifact: target/aarch64-apple-darwin/release/libzylon_node.dylib
+            ffi_artifact: target/aarch64-apple-darwin/release/libzylon_ffi.dylib
+            ffi_name: libzylon_ffi.dylib
+            wheel_plat: macosx_11_0_arm64
           - os: macos-latest
             platform: darwin
             arch: x64
             target: x86_64-apple-darwin
             artifact: target/x86_64-apple-darwin/release/libzylon_node.dylib
+            ffi_artifact: target/x86_64-apple-darwin/release/libzylon_ffi.dylib
+            ffi_name: libzylon_ffi.dylib
+            wheel_plat: macosx_10_12_x86_64
 
     steps:
       - uses: actions/checkout@v4
@@ -45,20 +57,40 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Build zylon-node
-        run: cargo build --release -p zylon-node --target ${{ matrix.target }}
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
-      - name: Prepare native binary
+      - name: Build zylon-node and zylon-ffi
+        run: cargo build --release -p zylon-node -p zylon-ffi --target ${{ matrix.target }}
+
+      - name: Prepare native binaries
         shell: bash
         run: |
-          mkdir -p dist-native
+          mkdir -p dist-native packages/zylondb-py/zylondb/native
           cp "${{ matrix.artifact }}" "dist-native/zylon_node.${{ matrix.platform }}-${{ matrix.arch }}.node"
+          cp "${{ matrix.ffi_artifact }}" "packages/zylondb-py/zylondb/native/${{ matrix.ffi_name }}"
+
+      - name: Build Python wheel
+        shell: bash
+        env:
+          ZYLON_WHEEL_PLAT: ${{ matrix.wheel_plat }}
+        run: |
+          python -m pip install --upgrade build wheel setuptools
+          python -m build --wheel --no-isolation packages/zylondb-py
 
       - name: Upload native artifact
         uses: actions/upload-artifact@v4
         with:
           name: zylon-node-${{ matrix.platform }}-${{ matrix.arch }}
           path: dist-native/zylon_node.${{ matrix.platform }}-${{ matrix.arch }}.node
+
+      - name: Upload Python wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: zylondb-wheel-${{ matrix.platform }}-${{ matrix.arch }}
+          path: packages/zylondb-py/dist/*.whl
 
   publish-release:
     needs: build-native
@@ -69,10 +101,38 @@ jobs:
       - name: Download all native binaries
         uses: actions/download-artifact@v4
         with:
+          pattern: zylon-node-*
           path: packages/zylondb/native
+          merge-multiple: true
+
+      - name: Download all Python wheels
+        uses: actions/download-artifact@v4
+        with:
+          pattern: zylondb-wheel-*
+          path: dist-wheels
           merge-multiple: true
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: packages/zylondb/native/*.node
+          files: |
+            packages/zylondb/native/*.node
+            dist-wheels/*.whl
+
+  publish-pypi:
+    needs: build-native
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - name: Download all Python wheels
+        uses: actions/download-artifact@v4
+        with:
+          pattern: zylondb-wheel-*
+          path: dist-wheels
+          merge-multiple: true
+
+      - name: Publish Python wheels to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist-wheels/

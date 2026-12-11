@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=61.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,8 +8,32 @@ version = "1.1.0"
 description = "Python bindings for ZylonDB embedded document database (powered by Rust)"
 readme = "README.md"
 requires-python = ">=3.9"
-license = { text = "MIT" }
+license = "MIT"
+keywords = ["database", "embedded", "document-db", "json", "rust", "wal"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Rust",
+  "Topic :: Database",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/praveenax/zylondb"
+Repository = "https://github.com/praveenax/zylondb"
+Issues = "https://github.com/praveenax/zylondb/issues"
 
 [tool.setuptools.packages.find]
 include = ["zylondb*"]
+
+[tool.setuptools.package-data]
+zylondb = ["native/*.dll", "native/*.so", "native/*.dylib"]
