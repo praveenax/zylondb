@@ -14,6 +14,7 @@ mod tests {
 }
 
 pub(crate) mod compression;
+pub(crate) mod crypto;
 pub mod segmented;
 pub mod storage;
 

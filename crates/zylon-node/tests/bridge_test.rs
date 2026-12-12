@@ -172,3 +172,54 @@ fn persists_indexes_and_compression_across_reopen() {
         .unwrap();
     assert!(got.contains("long_bio_"));
 }
+
+#[test]
+fn supports_encryption_key_hex_and_binary_blobs() {
+    let dir = TempDir::new("bridge-enc-blob");
+    let dir_str = dir.path().to_str().unwrap();
+    let hex_key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    let wrong_hex_key = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";
+    let blob = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0xFF];
+
+    {
+        let mut engine = NativeEngine::open_with_config(
+            dir_str,
+            &format!(r#"{{"encryptionKeyHex":"{hex_key}","compression":true}}"#),
+        )
+        .unwrap();
+        engine
+            .dispatch(
+                "insert",
+                r#"{"collection":"saves","doc":{"_id":"slot1","chapter":3}}"#,
+            )
+            .unwrap();
+        engine.put_blob("chunks", "0_0", &blob).unwrap();
+        engine.close().unwrap();
+    }
+
+    {
+        let mut reopened = NativeEngine::open_with_config(
+            dir_str,
+            &format!(r#"{{"encryptionKeyHex":"{hex_key}"}}"#),
+        )
+        .unwrap();
+        let doc = reopened
+            .dispatch_read("get", r#"{"collection":"saves","id":"slot1"}"#)
+            .unwrap();
+        assert!(doc.contains("\"chapter\":3"));
+        assert_eq!(reopened.get_blob("chunks", "0_0").unwrap(), Some(blob));
+        assert!(reopened.delete_blob("chunks", "0_0").unwrap());
+        assert_eq!(reopened.get_blob("chunks", "0_0").unwrap(), None);
+        reopened.close().unwrap();
+    }
+
+    let wrong = NativeEngine::open_with_config(
+        dir_str,
+        &format!(r#"{{"encryptionKeyHex":"{wrong_hex_key}"}}"#),
+    )
+    .unwrap();
+    let err = wrong
+        .dispatch_read("get", r#"{"collection":"saves","id":"slot1"}"#)
+        .unwrap_err();
+    assert_eq!(err.code, "CORRUPT_DATA");
+}

@@ -115,6 +115,16 @@ impl<'a> Collection<'a> {
         Ok(format!("{}:{id}", self.name))
     }
 
+    fn blob_key(&self, id: &str) -> io::Result<String> {
+        if id.is_empty() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "Blob ID cannot be empty",
+            ));
+        }
+        Ok(format!("blob:{}:{id}", self.name))
+    }
+
     fn prefix(&self) -> String {
         format!("{}:", self.name)
     }
@@ -375,6 +385,34 @@ impl<'a> Collection<'a> {
         Ok(existed)
     }
 
+    /// Store raw binary data (e.g., world chunks, replays, thumbnails) under `id`.
+    pub fn put_blob(&mut self, id: &str, data: &[u8]) -> io::Result<()> {
+        let key = self.blob_key(id)?;
+        self.engine.put_bytes(&key, data)
+    }
+
+    /// Store raw binary data under `id` with an expiration TTL.
+    pub fn put_blob_with_ttl(&mut self, id: &str, data: &[u8], ttl: Duration) -> io::Result<()> {
+        let key = self.blob_key(id)?;
+        self.engine.put_bytes_with_ttl(&key, data, ttl)
+    }
+
+    /// Retrieve raw binary data stored under `id`.
+    pub fn get_blob(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
+        let key = self.blob_key(id)?;
+        self.engine.get_bytes(&key)
+    }
+
+    /// Delete a binary blob stored under `id`.
+    pub fn delete_blob(&mut self, id: &str) -> io::Result<bool> {
+        let key = self.blob_key(id)?;
+        let existed = self.engine.contains_key(&key);
+        if existed {
+            self.engine.delete(&key)?;
+        }
+        Ok(existed)
+    }
+
     /// Optimistically delete a document only if its `_version` matches `expected_version`.
     pub fn delete_if_version(&mut self, id: &str, expected_version: i64) -> io::Result<bool> {
         let key = self.doc_key(id)?;
@@ -495,6 +533,16 @@ impl<'a> ReadCollection<'a> {
         Ok(format!("{}:{id}", self.name))
     }
 
+    fn blob_key(&self, id: &str) -> io::Result<String> {
+        if id.is_empty() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "Blob ID cannot be empty",
+            ));
+        }
+        Ok(format!("blob:{}:{id}", self.name))
+    }
+
     fn prefix(&self) -> String {
         format!("{}:", self.name)
     }
@@ -511,6 +559,12 @@ impl<'a> ReadCollection<'a> {
     pub fn get_raw(&self, id: &str) -> io::Result<Option<String>> {
         let key = self.doc_key(id)?;
         self.engine.get(&key)
+    }
+
+    /// Retrieve raw binary data stored under `id`.
+    pub fn get_blob(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
+        let key = self.blob_key(id)?;
+        self.engine.get_bytes(&key)
     }
 
     pub fn get_many<S: AsRef<str>>(&self, ids: &[S]) -> io::Result<Vec<Option<Document>>> {

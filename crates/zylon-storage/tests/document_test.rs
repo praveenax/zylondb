@@ -394,3 +394,30 @@ fn supports_concurrent_read_collections_across_threads() {
         }
     });
 }
+
+#[test]
+fn stores_and_reads_binary_blobs_isolated_from_json_documents() {
+    let dir = TempDir::new("blobs");
+    let mut db = Database::open(dir.path()).unwrap();
+
+    let chunk_bytes = vec![0xFF, 0x00, 0xAB, 0xCD, 0xFE, 0x01, 0x02];
+    {
+        let mut world = db.collection("world").unwrap();
+        world
+            .insert(Document::new().set("_id", "meta").set("seed", 42))
+            .unwrap();
+        world.put_blob("chunk-0-0", &chunk_bytes).unwrap();
+
+        // Blobs must not pollute JSON document counts or scans.
+        assert_eq!(world.count(), 1);
+        assert_eq!(world.all().unwrap().len(), 1);
+        assert_eq!(world.get_blob("chunk-0-0").unwrap(), Some(chunk_bytes.clone()));
+    }
+
+    let reader = db.read_collection("world").unwrap();
+    assert_eq!(reader.get_blob("chunk-0-0").unwrap(), Some(chunk_bytes));
+
+    let mut world = db.collection("world").unwrap();
+    assert!(world.delete_blob("chunk-0-0").unwrap());
+    assert_eq!(world.get_blob("chunk-0-0").unwrap(), None);
+}

@@ -136,3 +136,120 @@ pub unsafe extern "C" fn zylon_free_string(ptr: *mut c_char) {
         drop(CString::from_raw(ptr));
     }
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn zylon_put_blob(
+    handle: u64,
+    collection: *const c_char,
+    id: *const c_char,
+    data: *const u8,
+    len: usize,
+) -> i32 {
+    let Ok(col_str) = read_c_str(collection) else {
+        return -1;
+    };
+    let Ok(id_str) = read_c_str(id) else {
+        return -1;
+    };
+    if len > 0 && data.is_null() {
+        return -1;
+    }
+    let slice = if len == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(data, len)
+    };
+
+    let handle_lock = {
+        let guard = engines().lock().expect("engines mutex");
+        guard.get(&handle).cloned()
+    };
+    let Some(engine_lock) = handle_lock else {
+        return -1;
+    };
+    let mut engine = engine_lock.write().expect("engine rwlock poisoned");
+    match engine.put_blob(&col_str, &id_str, slice) {
+        Ok(()) => 0,
+        Err(_) => -1,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn zylon_get_blob(
+    handle: u64,
+    collection: *const c_char,
+    id: *const c_char,
+    out_data: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    if out_data.is_null() || out_len.is_null() {
+        return -1;
+    }
+    *out_data = std::ptr::null_mut();
+    *out_len = 0;
+
+    let Ok(col_str) = read_c_str(collection) else {
+        return -1;
+    };
+    let Ok(id_str) = read_c_str(id) else {
+        return -1;
+    };
+
+    let handle_lock = {
+        let guard = engines().lock().expect("engines mutex");
+        guard.get(&handle).cloned()
+    };
+    let Some(engine_lock) = handle_lock else {
+        return -1;
+    };
+    let engine = engine_lock.read().expect("engine rwlock poisoned");
+    match engine.get_blob(&col_str, &id_str) {
+        Ok(Some(bytes)) => {
+            let len = bytes.len();
+            let mut boxed = bytes.into_boxed_slice();
+            let ptr = boxed.as_mut_ptr();
+            std::mem::forget(boxed);
+            *out_data = ptr;
+            *out_len = len;
+            1
+        }
+        Ok(None) => 0,
+        Err(_) => -1,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn zylon_delete_blob(
+    handle: u64,
+    collection: *const c_char,
+    id: *const c_char,
+) -> i32 {
+    let Ok(col_str) = read_c_str(collection) else {
+        return -1;
+    };
+    let Ok(id_str) = read_c_str(id) else {
+        return -1;
+    };
+
+    let handle_lock = {
+        let guard = engines().lock().expect("engines mutex");
+        guard.get(&handle).cloned()
+    };
+    let Some(engine_lock) = handle_lock else {
+        return -1;
+    };
+    let mut engine = engine_lock.write().expect("engine rwlock poisoned");
+    match engine.delete_blob(&col_str, &id_str) {
+        Ok(true) => 1,
+        Ok(false) => 0,
+        Err(_) => -1,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn zylon_free_bytes(ptr: *mut u8, len: usize) {
+    if !ptr.is_null() {
+        let slice = std::ptr::slice_from_raw_parts_mut(ptr, len);
+        drop(Box::from_raw(slice));
+    }
+}

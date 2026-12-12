@@ -12,12 +12,13 @@ use std::{
 };
 
 use crate::{
-    compression::compress_if_smaller,
+    compression::{compress_if_smaller, decompress_if_needed},
+    crypto::{decrypt_if_needed, encrypt_record},
     storage::{
         BatchOp, CompactionStats, DEFAULT_READ_CACHE_CAPACITY, FILE_HEADER_SIZE, FILE_MAGIC,
         FILE_VERSION, OP_DELETE, OP_PUT, OP_PUT_TTL, ReadCache, StorageStats, SyncPolicy, WriteBatch,
         compute_expires_at_ms, encode_record, encode_record_into, initialize_or_validate_header,
-        is_expired, lock_exclusive, now_ms, read_record_bytes, read_record_value_with_buf,
+        is_expired, lock_exclusive, now_ms, read_record_bytes, read_record_bytes_with_buf,
         scan_records,
     },
 };
@@ -25,7 +26,7 @@ use crate::{
 const DEFAULT_MAX_SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
 const DEFAULT_AUTO_COMPACT_THRESHOLD: usize = 4;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SegmentedConfig {
     /// Maximum size in bytes of an active segment before rotating to a new segment.
     pub max_segment_bytes: u64,
@@ -35,6 +36,20 @@ pub struct SegmentedConfig {
     pub auto_compact_threshold: Option<usize>,
     /// Enable transparent block compression for large record values.
     pub compression: bool,
+    /// Optional 256-bit ChaCha20-Poly1305 key for authenticated encryption at rest.
+    pub encryption_key: Option<[u8; 32]>,
+}
+
+impl std::fmt::Debug for SegmentedConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SegmentedConfig")
+            .field("max_segment_bytes", &self.max_segment_bytes)
+            .field("sync_policy", &self.sync_policy)
+            .field("auto_compact_threshold", &self.auto_compact_threshold)
+            .field("compression", &self.compression)
+            .field("encryption_key", &self.encryption_key.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 impl Default for SegmentedConfig {
@@ -44,6 +59,7 @@ impl Default for SegmentedConfig {
             sync_policy: SyncPolicy::Always,
             auto_compact_threshold: Some(DEFAULT_AUTO_COMPACT_THRESHOLD),
             compression: false,
+            encryption_key: None,
         }
     }
 }
@@ -85,6 +101,7 @@ struct EngineState {
     write_generation: u64,
     synced_generation: u64,
     sync_in_progress: bool,
+    encryption_key: Option<[u8; 32]>,
 }
 
 impl EngineState {
@@ -135,20 +152,26 @@ impl EngineState {
         Ok(())
     }
 
-    fn read_value(&mut self, entry: SegmentedIndexEntry, key: &[u8]) -> io::Result<String> {
+    fn read_bytes(&mut self, entry: SegmentedIndexEntry, key: &[u8]) -> io::Result<Vec<u8>> {
         let mut buf = std::mem::take(&mut self.read_buf);
         let res = if entry.segment_id == self.active_id {
-            read_record_value_with_buf(&mut self.active_file, entry.offset, key, &mut buf)
+            read_record_bytes_with_buf(&mut self.active_file, entry.offset, key, &mut buf)
         } else if let Some(file) = self.sealed_files.get_mut(&entry.segment_id) {
-            read_record_value_with_buf(file, entry.offset, key, &mut buf)
+            read_record_bytes_with_buf(file, entry.offset, key, &mut buf)
         } else {
             let mut file = File::open(segment_path(&self.dir, entry.segment_id))?;
-            let r = read_record_value_with_buf(&mut file, entry.offset, key, &mut buf);
+            let r = read_record_bytes_with_buf(&mut file, entry.offset, key, &mut buf);
             self.sealed_files.insert(entry.segment_id, file);
             r
         };
         self.read_buf = buf;
-        res
+        let decrypted = decrypt_if_needed(res?, key, self.encryption_key.as_ref())?;
+        decompress_if_needed(decrypted)
+    }
+
+    fn read_value(&mut self, entry: SegmentedIndexEntry, key: &[u8]) -> io::Result<String> {
+        let bytes = self.read_bytes(entry, key)?;
+        String::from_utf8(bytes).map_err(|err| io::Error::new(ErrorKind::InvalidData, err))
     }
 }
 
@@ -228,6 +251,7 @@ impl SegmentedStorageEngine {
             write_generation: 0,
             synced_generation: 0,
             sync_in_progress: false,
+            encryption_key: config.encryption_key,
         }));
 
         Ok(Self {
@@ -245,6 +269,11 @@ impl SegmentedStorageEngine {
         self.append_single(OP_PUT, key.as_bytes(), value.as_bytes(), None)
     }
 
+    /// Store raw binary bytes under `key` (supports compression and encryption when configured).
+    pub fn put_bytes(&self, key: &str, value: &[u8]) -> io::Result<()> {
+        self.append_single(OP_PUT, key.as_bytes(), value, None)
+    }
+
     pub fn put_with_ttl(&self, key: &str, value: &str, ttl: Duration) -> io::Result<()> {
         let expires_at_ms = compute_expires_at_ms(ttl)?;
         self.append_single(
@@ -253,6 +282,12 @@ impl SegmentedStorageEngine {
             value.as_bytes(),
             Some(expires_at_ms),
         )
+    }
+
+    /// Store raw binary bytes under `key` with an expiration TTL.
+    pub fn put_bytes_with_ttl(&self, key: &str, value: &[u8], ttl: Duration) -> io::Result<()> {
+        let expires_at_ms = compute_expires_at_ms(ttl)?;
+        self.append_single(OP_PUT_TTL, key.as_bytes(), value, Some(expires_at_ms))
     }
 
     pub fn delete(&self, key: &str) -> io::Result<()> {
@@ -276,7 +311,16 @@ impl SegmentedStorageEngine {
         } else {
             None
         };
-        let payload_bytes = compressed.as_deref().unwrap_or(value);
+        let after_comp = compressed.as_deref().unwrap_or(value);
+        let encrypted = if matches!(operation, OP_PUT | OP_PUT_TTL) {
+            self.config
+                .encryption_key
+                .as_ref()
+                .map(|enc_key| encrypt_record(enc_key, key, after_comp))
+        } else {
+            None
+        };
+        let payload_bytes = encrypted.as_deref().unwrap_or(after_comp);
         let (should_auto_compact, sync_generation) = {
             let mut state = self.state.lock().expect("engine mutex poisoned");
             state.write_buf.clear();
@@ -408,7 +452,13 @@ impl SegmentedStorageEngine {
                         } else {
                             None
                         };
-                        let payload_bytes = compressed.as_deref().unwrap_or(value.as_bytes());
+                        let after_comp = compressed.as_deref().unwrap_or(value.as_bytes());
+                        let encrypted = self
+                            .config
+                            .encryption_key
+                            .as_ref()
+                            .map(|enc_key| encrypt_record(enc_key, key.as_bytes(), after_comp));
+                        let payload_bytes = encrypted.as_deref().unwrap_or(after_comp);
                         encode_record_into(
                             &mut state.write_buf,
                             operation,
@@ -515,6 +565,22 @@ impl SegmentedStorageEngine {
             .cache
             .insert(key.as_bytes().to_vec(), value.clone(), entry.expires_at_ms);
         Ok(Some(value))
+    }
+
+    /// Retrieve raw binary bytes stored under `key`.
+    pub fn get_bytes(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
+        let mut state = self.state.lock().expect("engine mutex poisoned");
+        let Some(&entry) = state.index.get(key.as_bytes()) else {
+            return Ok(None);
+        };
+        let now = now_ms();
+        if is_expired(entry.expires_at_ms, now) {
+            state.index.remove(key.as_bytes());
+            state.cache.invalidate(key.as_bytes());
+            return Ok(None);
+        }
+        let bytes = state.read_bytes(entry, key.as_bytes())?;
+        Ok(Some(bytes))
     }
 
     /// Fetch multiple keys under a single lock acquisition, reusing the read buffer and cache.

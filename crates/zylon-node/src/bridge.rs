@@ -94,6 +94,9 @@ impl NativeEngine {
             if let Some(compression) = obj.get("compression").and_then(Value::as_bool) {
                 config.compression = compression;
             }
+            if let Some(hex_key) = obj.get("encryptionKeyHex").and_then(Value::as_str) {
+                config.encryption_key = Some(parse_hex_key_32(hex_key)?);
+            }
             if let Some(policy) = obj.get("syncPolicy").and_then(Value::as_str) {
                 config.sync_policy = match policy {
                     "always" => SyncPolicy::Always,
@@ -125,6 +128,27 @@ impl NativeEngine {
             db: Some(db),
             indexes,
         })
+    }
+
+    /// Store raw binary data directly without JSON serialization overhead.
+    pub fn put_blob(&mut self, collection: &str, id: &str, data: &[u8]) -> Result<(), BridgeError> {
+        let db = self.db_mut()?;
+        let mut col = db.collection(collection).map_err(|e| BridgeError::from_io(&e))?;
+        col.put_blob(id, data).map_err(|e| BridgeError::from_io(&e))
+    }
+
+    /// Retrieve raw binary data directly without JSON serialization overhead.
+    pub fn get_blob(&self, collection: &str, id: &str) -> Result<Option<Vec<u8>>, BridgeError> {
+        let db = self.db()?;
+        let col = db.read_collection(collection).map_err(|e| BridgeError::from_io(&e))?;
+        col.get_blob(id).map_err(|e| BridgeError::from_io(&e))
+    }
+
+    /// Delete raw binary data directly.
+    pub fn delete_blob(&mut self, collection: &str, id: &str) -> Result<bool, BridgeError> {
+        let db = self.db_mut()?;
+        let mut col = db.collection(collection).map_err(|e| BridgeError::from_io(&e))?;
+        col.delete_blob(id).map_err(|e| BridgeError::from_io(&e))
     }
 
     pub fn close(&mut self) -> Result<(), BridgeError> {
@@ -646,6 +670,36 @@ fn load_all_indexes(dir: &Path) -> io::Result<HashMap<String, IndexManager>> {
         map.insert(col.clone(), IndexManager::from_value(idx_val)?);
     }
     Ok(map)
+}
+
+fn parse_hex_key_32(hex: &str) -> Result<[u8; 32], BridgeError> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return Err(BridgeError::new(
+            "INVALID_INPUT",
+            "encryptionKeyHex must be exactly 64 hex characters (32 bytes)",
+        ));
+    }
+    let mut key = [0u8; 32];
+    for (i, chunk) in bytes.chunks_exact(2).enumerate() {
+        let hi = hex_nibble(chunk[0]).ok_or_else(|| {
+            BridgeError::new("INVALID_INPUT", "Invalid hex character in encryptionKeyHex")
+        })?;
+        let lo = hex_nibble(chunk[1]).ok_or_else(|| {
+            BridgeError::new("INVALID_INPUT", "Invalid hex character in encryptionKeyHex")
+        })?;
+        key[i] = (hi << 4) | lo;
+    }
+    Ok(key)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn req_str<'a>(obj: &'a Value, key: &str) -> Result<&'a str, BridgeError> {

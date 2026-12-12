@@ -202,3 +202,50 @@ fn compresses_large_values_and_persists_across_reopen() {
     assert_eq!(reopened.get("chunk:1").unwrap(), Some(big_payload));
     assert_eq!(reopened.get("small:1").unwrap(), Some("ok".to_string()));
 }
+
+#[test]
+fn encrypts_and_authenticates_records_with_chacha20_poly1305() {
+    let dir = TempDir::new("encryption");
+    let key = [0x42u8; 32];
+    let wrong_key = [0x99u8; 32];
+    let secret_json = r#"{"saveSlot":1,"secret":"dragon_castle_key"}"#;
+    let raw_blob = vec![0xFF, 0x00, 0x13, 0x37, 0xFE, 0xAB];
+
+    let enc_config = SegmentedConfig {
+        compression: true,
+        encryption_key: Some(key),
+        sync_policy: SyncPolicy::Always,
+        ..Default::default()
+    };
+
+    {
+        let db = SegmentedStorageEngine::open(dir.path(), enc_config.clone()).unwrap();
+        db.put("save:1", secret_json).unwrap();
+        db.put_bytes("blob:map", &raw_blob).unwrap();
+    }
+
+    // Plaintext must not appear in segment files on disk.
+    for entry in fs::read_dir(dir.path()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) == Some("zylon") {
+            let bytes = fs::read(&path).unwrap();
+            assert!(!bytes.windows(b"dragon_castle_key".len()).any(|w| w == b"dragon_castle_key"));
+        }
+    }
+
+    // Reopening with the right key succeeds.
+    {
+        let reopened = SegmentedStorageEngine::open(dir.path(), enc_config).unwrap();
+        assert_eq!(reopened.get("save:1").unwrap(), Some(secret_json.to_string()));
+        assert_eq!(reopened.get_bytes("blob:map").unwrap(), Some(raw_blob));
+    }
+
+    // Reopening with the wrong key rejects decryption.
+    let wrong_config = SegmentedConfig {
+        encryption_key: Some(wrong_key),
+        ..Default::default()
+    };
+    let wrong_db = SegmentedStorageEngine::open(dir.path(), wrong_config).unwrap();
+    let err = wrong_db.get("save:1").unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+}
