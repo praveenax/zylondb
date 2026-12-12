@@ -154,6 +154,94 @@ async function main(): Promise<void> {
     } finally {
       rmSync(gameDir, { recursive: true, force: true });
     }
+
+    // 5. Phase B-D Agent Features (Vector + Full-Text Recall, Graph Traversal, Explain)
+    const agentDir = mkdtempSync(join(tmpdir(), "zylondb-agent-bench-"));
+    try {
+      const agentDb = await ZylonDB.open(agentDir, { syncPolicy: "batch" });
+      const memories = agentDb.collection<{
+        _id?: string;
+        body: string;
+        emb: number[];
+      }>("_memories");
+      await memories.createIndex({
+        name: "idx_vec",
+        fields: ["emb"],
+        kind: "vector",
+        dimensions: 8,
+        metric: "cosine",
+      });
+      await memories.createIndex({
+        name: "idx_txt",
+        fields: ["body"],
+        kind: "fulltext",
+      });
+
+      const memDocs = Array.from({ length: count }, (_, i) => ({
+        _id: `m-${i}`,
+        body: `obsidian dragon lore entry ${i % 10} northern citadel`,
+        emb: [Math.cos(i * 0.1), Math.sin(i * 0.1), 0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
+      }));
+      await memories.insertMany(memDocs);
+
+      const edges = agentDb.collection<{ from: string; to: string; type: string; weight: number }>(
+        "_edges"
+      );
+      await edges.createIndex({ name: "idx_from", fields: ["from"], kind: "hash" });
+      await edges.insertMany(
+        Array.from({ length: count - 1 }, (_, i) => ({
+          from: `m-${i}`,
+          to: `m-${i + 1}`,
+          type: "relates_to",
+          weight: 0.9,
+        }))
+      );
+
+      const recallIters = Math.min(100, count);
+      const recallLatencies: number[] = [];
+      const recallStart = performance.now();
+      for (let i = 0; i < recallIters; i++) {
+        const t0 = performance.now();
+        await memories
+          .query()
+          .similarTo("emb", [1, 0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6], "cosine")
+          .searchText("body", "dragon citadel")
+          .limit(5)
+          .get();
+        recallLatencies.push(performance.now() - t0);
+      }
+      report("hybrid recall (top 5)", recallLatencies, performance.now() - recallStart);
+
+      const travLatencies: number[] = [];
+      const travStart = performance.now();
+      for (let i = 0; i < recallIters; i++) {
+        const t0 = performance.now();
+        await agentDb.traverse({
+          edgeCollection: "_edges",
+          startId: `m-${i % Math.max(1, count - 3)}`,
+          direction: "out",
+          maxDepth: 2,
+        });
+        travLatencies.push(performance.now() - t0);
+      }
+      report("graph traverse (depth 2)", travLatencies, performance.now() - travStart);
+
+      const explainLatencies: number[] = [];
+      const explainStart = performance.now();
+      for (let i = 0; i < recallIters; i++) {
+        const t0 = performance.now();
+        await memories
+          .query()
+          .similarTo("emb", [1, 0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6], "cosine")
+          .explain();
+        explainLatencies.push(performance.now() - t0);
+      }
+      report("query explain", explainLatencies, performance.now() - explainStart);
+
+      await agentDb.close();
+    } finally {
+      rmSync(agentDir, { recursive: true, force: true });
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
