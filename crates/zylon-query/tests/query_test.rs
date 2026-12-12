@@ -5,7 +5,9 @@ use std::{
 };
 
 use zylon_index::{DistanceMetric, IndexDefinition, IndexManager};
-use zylon_query::{Filter, Query, SortOrder, where_field};
+use zylon_query::{
+    Filter, GraphTraversal, Query, SortOrder, TraversalDirection, where_field,
+};
 use zylon_storage::{Database, Document, Value};
 
 static NEXT_DIR_ID: AtomicUsize = AtomicUsize::new(1);
@@ -239,4 +241,90 @@ fn executes_hybrid_vector_and_fulltext_queries_with_filters() {
         assert_eq!(filtered[0].id(), Some("n1"));
         assert_eq!(filtered[1].id(), Some("n3"));
     }
+}
+
+#[test]
+fn traverses_temporal_weighted_graph_with_cycle_detection() {
+    let dir = TempDir::new("graph");
+    let mut db = Database::open(dir.path()).unwrap();
+
+    let mut edges = db.collection("_edges").unwrap();
+    edges
+        .insert(
+            Document::new()
+                .set("_id", "e1")
+                .set("from", "alice")
+                .set("to", "guild")
+                .set("type", "member_of")
+                .set("weight", 0.9)
+                .set("validFrom", 100)
+                .set("validTo", 500),
+        )
+        .unwrap();
+    edges
+        .insert(
+            Document::new()
+                .set("_id", "e2")
+                .set("from", "guild")
+                .set("to", "citadel")
+                .set("type", "located_in")
+                .set("weight", 0.8),
+        )
+        .unwrap();
+    // Cycle back to alice + low-weight edge that should be filtered out.
+    edges
+        .insert(
+            Document::new()
+                .set("_id", "e3")
+                .set("from", "citadel")
+                .set("to", "alice")
+                .set("type", "founded_by")
+                .set("weight", 0.2),
+        )
+        .unwrap();
+
+    let res = GraphTraversal::new("alice")
+        .direction(TraversalDirection::Out)
+        .max_depth(3)
+        .min_weight(0.5)
+        .active_at_ms(250)
+        .execute(&edges, None)
+        .unwrap();
+
+    assert_eq!(res.node_ids, vec!["guild".to_string(), "citadel".to_string()]);
+    assert_eq!(res.edges.len(), 2);
+
+    // Expired at ts=600 filters out e1, leaving 0 reachable nodes.
+    let expired = GraphTraversal::new("alice")
+        .direction(TraversalDirection::Out)
+        .active_at_ms(600)
+        .execute(&edges, None)
+        .unwrap();
+    assert!(expired.node_ids.is_empty());
+}
+
+#[test]
+fn explains_query_execution_plans() {
+    let mut mgr = IndexManager::new();
+    mgr.create_index(IndexDefinition::btree("idx_age", vec!["age".into()]), &[])
+        .unwrap();
+    mgr.create_vector_index("idx_vec", "emb", 2, DistanceMetric::Cosine, &[])
+        .unwrap();
+
+    let top_k = Query::new()
+        .filter(where_field("age").gte(18))
+        .sort("age", SortOrder::Desc)
+        .limit(5)
+        .explain(Some(&mgr));
+    assert_eq!(top_k.plan, "btree_top_k");
+    assert_eq!(top_k.index_name.as_deref(), Some("idx_age"));
+
+    let vec_plan = Query::new()
+        .similar_to("emb", vec![1.0, 0.0], DistanceMetric::Cosine)
+        .explain(Some(&mgr));
+    assert_eq!(vec_plan.plan, "vector_index");
+    assert_eq!(vec_plan.index_name.as_deref(), Some("idx_vec"));
+
+    let scan = Query::new().filter(where_field("city").eq("Chennai")).explain(Some(&mgr));
+    assert_eq!(scan.plan, "collection_scan");
 }

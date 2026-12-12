@@ -8,7 +8,9 @@ use std::{
 
 use zylon_core::{SegmentedConfig, SyncPolicy};
 use zylon_index::{DistanceMetric, IndexDefinition, IndexError, IndexManager, extract_vector};
-use zylon_query::{Filter, Query, SortOrder, where_field};
+use zylon_query::{
+    Filter, GraphTraversal, Query, SortOrder, TraversalDirection, where_field,
+};
 use zylon_storage::{Database, Document, Patch, Value};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,7 +175,10 @@ impl NativeEngine {
 
     /// Returns `true` if `op` only reads state and can run concurrently under a shared lock.
     pub fn is_read_op(op: &str) -> bool {
-        matches!(op, "get" | "ttl" | "count" | "query" | "stats" | "collections")
+        matches!(
+            op,
+            "get" | "ttl" | "count" | "query" | "explain" | "traverse" | "stats" | "collections"
+        )
     }
 
     /// Execute a read-only operation using only `&self`, enabling concurrent readers.
@@ -186,6 +191,8 @@ impl NativeEngine {
             "ttl" => self.op_ttl(&payload),
             "count" => self.op_count(&payload),
             "query" => self.op_query(&payload),
+            "explain" => self.op_explain(&payload),
+            "traverse" => self.op_traverse(&payload),
             "stats" => self.op_stats(),
             "collections" => self.op_collections(),
             _ => Err(BridgeError::new(
@@ -213,6 +220,8 @@ impl NativeEngine {
             "createIndex" => self.op_create_index(&payload),
             "checkpointIndexes" => self.op_checkpoint_indexes(),
             "query" => self.op_query(&payload),
+            "explain" => self.op_explain(&payload),
+            "traverse" => self.op_traverse(&payload),
             "compact" => self.op_compact(),
             "stats" => self.op_stats(),
             "collections" => self.op_collections(),
@@ -644,6 +653,95 @@ impl NativeEngine {
 
         let values: Vec<Value> = docs.into_iter().map(Value::from).collect();
         Ok(Value::Array(values).to_json())
+    }
+
+    fn op_explain(&self, payload: &Value) -> Result<String, BridgeError> {
+        let col_name = req_str(payload, "collection")?;
+        let spec = payload
+            .as_object()
+            .and_then(|m| m.get("spec"))
+            .ok_or_else(|| BridgeError::new("INVALID_INPUT", "Missing 'spec' object"))?;
+        let query = parse_query(spec)?;
+        let idx_mgr = self.indexes.get(col_name);
+        let db = self.db()?;
+        let col = db.read_collection(col_name).map_err(|e| BridgeError::from_io(&e))?;
+        let explained = query.explain(idx_mgr);
+
+        let mut out = BTreeMap::new();
+        out.insert("plan".to_string(), Value::String(explained.plan.to_string()));
+        out.insert(
+            "indexName".to_string(),
+            explained
+                .index_name
+                .map(Value::String)
+                .unwrap_or(Value::Null),
+        );
+        out.insert("collectionCount".to_string(), Value::Int(col.count() as i64));
+        Ok(Value::Object(out).to_json())
+    }
+
+    fn op_traverse(&self, payload: &Value) -> Result<String, BridgeError> {
+        let edge_col_name = req_str(payload, "edgeCollection")?;
+        let start_id = req_str(payload, "startId")?;
+        let dir_str = opt_str(payload, "direction").unwrap_or("out");
+        let direction = TraversalDirection::from_str(dir_str).ok_or_else(|| {
+            BridgeError::new(
+                "INVALID_INPUT",
+                format!("Invalid traversal direction '{dir_str}'"),
+            )
+        })?;
+
+        let mut traversal = GraphTraversal::new(start_id).direction(direction);
+        if let Some(depth) = opt_i64(payload, "maxDepth")? {
+            if depth >= 0 {
+                traversal = traversal.max_depth(depth as usize);
+            }
+        }
+        if let Some(min_w) = payload
+            .as_object()
+            .and_then(|m| m.get("minWeight"))
+            .and_then(Value::as_f64)
+        {
+            traversal = traversal.min_weight(min_w);
+        }
+        if let Some(ts) = opt_i64(payload, "activeAtMs")? {
+            traversal = traversal.active_at_ms(ts);
+        }
+        if let Some(types) = payload
+            .as_object()
+            .and_then(|m| m.get("edgeTypes"))
+            .and_then(Value::as_array)
+        {
+            let mut set = Vec::with_capacity(types.len());
+            for item in types {
+                let s = item.as_str().ok_or_else(|| {
+                    BridgeError::new("INVALID_INPUT", "edgeTypes entries must be strings")
+                })?;
+                set.push(s.to_string());
+            }
+            traversal = traversal.edge_types(set);
+        }
+
+        let db = self.db()?;
+        let edge_col = db
+            .read_collection(edge_col_name)
+            .map_err(|e| BridgeError::from_io(&e))?;
+        let edge_idx = self.indexes.get(edge_col_name);
+        let res = traversal
+            .execute(&edge_col, edge_idx)
+            .map_err(|e| BridgeError::from_io(&e))?;
+
+        let mut out = BTreeMap::new();
+        out.insert("startId".to_string(), Value::String(res.start_id));
+        out.insert(
+            "nodeIds".to_string(),
+            Value::Array(res.node_ids.into_iter().map(Value::String).collect()),
+        );
+        out.insert(
+            "edges".to_string(),
+            Value::Array(res.edges.into_iter().map(Value::from).collect()),
+        );
+        Ok(Value::Object(out).to_json())
     }
 
     fn op_compact(&mut self) -> Result<String, BridgeError> {

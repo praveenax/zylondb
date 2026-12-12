@@ -530,7 +530,14 @@ test("Agent tools (zylon_patch, zylon_commit_tx, zylon_create_index), resources,
     const toolNames = ((roTools.result as { tools: Array<{ name: string }> }).tools).map(
       (t) => t.name
     );
-    assert.deepEqual(toolNames.sort(), ["zylon_get", "zylon_query", "zylon_recall", "zylon_stats"]);
+    assert.deepEqual(toolNames.sort(), [
+      "zylon_explain",
+      "zylon_get",
+      "zylon_query",
+      "zylon_recall",
+      "zylon_stats",
+      "zylon_traverse",
+    ]);
 
     const roWrite = await callRo(11, "tools/call", {
       name: "zylon_insert",
@@ -594,6 +601,128 @@ test("Agent tools (zylon_patch, zylon_commit_tx, zylon_create_index), resources,
     assert.equal(recalled.length, 1);
     assert.equal(recalled[0]._id, "n1");
     assert.ok(recalled[0]._score > 1);
+  } finally {
+    await http.close();
+    await service.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Agent memory (remember, link, traverse, GraphRAG, explain), namespace isolation, and audit", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zylondb-mcp-phase-cd-"));
+  const service = await ZylonMcpService.open({ dbPath: dir, enableAudit: true });
+  const token = "agent-token";
+  const http = await startHttpMcpServer({
+    service,
+    host: "127.0.0.1",
+    port: 0,
+    authToken: token,
+  });
+
+  const callAgent = async (
+    ns: string | undefined,
+    id: number,
+    method: string,
+    params?: Record<string, unknown>
+  ) => {
+    const res = await fetch(http.url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+        ...(ns ? { "x-zylon-namespace": ns } : {}),
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+    });
+    return (await res.json()) as JsonRpcResponse;
+  };
+
+  try {
+    // Agent A stores two linked memories and supersedes an old fact.
+    await callAgent("agentA", 1, "tools/call", {
+      name: "zylon_remember",
+      arguments: { id: "mem1", content: "Dragon sleeps in northern cave", embedding: [1, 0] },
+    });
+    await callAgent("agentA", 2, "tools/call", {
+      name: "zylon_remember",
+      arguments: {
+        id: "mem2",
+        content: "Dragon moved to obsidian citadel",
+        embedding: [0.9, 0.1],
+        supersedesId: "mem1",
+      },
+    });
+    await callAgent("agentA", 3, "tools/call", {
+      name: "zylon_remember",
+      arguments: { id: "mem3", content: "Obsidian citadel weak point is east gate", embedding: [0, 1] },
+    });
+    await callAgent("agentA", 4, "tools/call", {
+      name: "zylon_link",
+      arguments: { from: "mem2", to: "mem3", type: "elaborates", weight: 0.95 },
+    });
+
+    // Superseded memory has supersededBy set.
+    const oldMem = parseToolJson<{ supersededBy?: string }>(
+      await callAgent("agentA", 5, "tools/call", {
+        name: "zylon_get",
+        arguments: { collection: "_memories", id: "mem1" },
+      })
+    );
+    assert.equal(oldMem.supersededBy, "mem2");
+
+    // GraphRAG recall finds mem2 and expands to mem3.
+    const graphRecall = parseToolJson<{
+      seeds: Array<{ _id: string }>;
+      expanded: Array<{ _id: string }>;
+      edges: Array<{ _id: string }>;
+    }>(
+      await callAgent("agentA", 6, "tools/call", {
+        name: "zylon_recall",
+        arguments: {
+          collection: "_memories",
+          similarTo: { field: "embedding", vector: [0.9, 0.1], metric: "cosine" },
+          limit: 1,
+          expandGraph: { maxDepth: 1, direction: "out" },
+        },
+      })
+    );
+    assert.equal(graphRecall.seeds[0]._id, "mem2");
+    assert.equal(graphRecall.expanded[0]._id, "mem3");
+    assert.equal(graphRecall.edges.length, 1);
+
+    // Traverse directly.
+    const trav = parseToolJson<{ nodeIds: string[] }>(
+      await callAgent("agentA", 7, "tools/call", {
+        name: "zylon_traverse",
+        arguments: { startId: "mem2", direction: "out", maxDepth: 2 },
+      })
+    );
+    assert.deepEqual(trav.nodeIds, ["mem3"]);
+
+    // Explain query plan.
+    const explained = parseToolJson<{ plan: string }>(
+      await callAgent("agentA", 8, "tools/call", {
+        name: "zylon_explain",
+        arguments: { collection: "_memories", where: { _id: "mem2" } },
+      })
+    );
+    assert.equal(explained.plan, "collection_scan");
+
+    // Agent B is isolated in its own namespace and cannot see Agent A's memories.
+    const agentBStats = parseToolJson<{ collections: string[] }>(
+      await callAgent("agentB", 9, "tools/call", { name: "zylon_stats" })
+    );
+    assert.equal(agentBStats.collections.length, 0);
+
+    // Audit log recorded Agent A's write operations.
+    const auditRows = parseToolJson<Array<{ tool: string; namespace: string }>>(
+      await callAgent("agentA", 10, "tools/call", {
+        name: "zylon_query",
+        arguments: { collection: "_audit" },
+      })
+    );
+    assert.ok(auditRows.length >= 4);
+    assert.ok(auditRows.every((r) => r.namespace === "agentA"));
   } finally {
     await http.close();
     await service.close();

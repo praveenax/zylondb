@@ -216,6 +216,22 @@ export class ZylonDB {
     nativeDispatch<boolean>(this.handle, "checkpointIndexes", {});
   }
 
+  async traverse(options: {
+    edgeCollection: string;
+    startId: string;
+    direction?: "out" | "in" | "both";
+    edgeTypes?: string[];
+    maxDepth?: number;
+    minWeight?: number;
+    activeAtMs?: number;
+  }): Promise<{
+    startId: string;
+    nodeIds: string[];
+    edges: Array<DocumentRecord & { _id: string }>;
+  }> {
+    return nativeDispatch(this.handle, "traverse", options);
+  }
+
   async close(): Promise<void> {
     if (!this.closed) {
       nativeClose(this.handle);

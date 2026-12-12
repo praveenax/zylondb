@@ -262,9 +262,18 @@ export async function startHttpMcpServer(
       return;
     }
 
+    const nsHeader = req.headers["x-zylon-namespace"];
+    const namespace =
+      typeof nsHeader === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(nsHeader.trim())
+        ? nsHeader.trim()
+        : undefined;
+
     const responses: JsonRpcResponse[] = [];
     for (const msg of messages) {
-      const response = await options.service.handleRequest(msg, { readOnly: auth.readOnly });
+      const response = await options.service.handleRequest(msg, {
+        readOnly: auth.readOnly,
+        namespace,
+      });
       if (response) {
         responses.push(response);
       }

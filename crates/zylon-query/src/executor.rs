@@ -19,6 +19,12 @@ pub struct QueryPage {
     pub has_more: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryExplain {
+    pub plan: &'static str,
+    pub index_name: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct VectorSearchSpec {
     pub field: String,
@@ -126,6 +132,56 @@ impl Query {
             query: query.into(),
         });
         self
+    }
+
+    pub fn explain(&self, indexes: Option<&IndexManager>) -> QueryExplain {
+        if let Some(mgr) = indexes {
+            if let Some(vs) = &self.vector_search {
+                if let Some(idx) = mgr.find_vector_index_for_field(&vs.field) {
+                    return QueryExplain {
+                        plan: "vector_index",
+                        index_name: Some(idx.name.clone()),
+                    };
+                }
+            }
+            if let Some(ts) = &self.text_search {
+                if let Some(idx) = mgr.find_fulltext_index_for_field(&ts.field) {
+                    return QueryExplain {
+                        plan: "fulltext_index",
+                        index_name: Some(idx.name.clone()),
+                    };
+                }
+            }
+            if self.limit.is_some() && self.sorts.len() == 1 {
+                let sort = &self.sorts[0];
+                if let Some(filter) = &self.filter {
+                    if find_range_condition(filter, &sort.field).is_some() {
+                        if let Some(def) = mgr.list_indexes().into_iter().find(|d| {
+                            d.kind == IndexKind::BTree
+                                && d.fields.len() == 1
+                                && d.fields[0] == sort.field
+                        }) {
+                            return QueryExplain {
+                                plan: "btree_top_k",
+                                index_name: Some(def.name.clone()),
+                            };
+                        }
+                    }
+                }
+            }
+            if let Some(filter) = &self.filter {
+                if try_index_candidates(mgr, filter).is_some() {
+                    return QueryExplain {
+                        plan: "secondary_index_scan",
+                        index_name: None,
+                    };
+                }
+            }
+        }
+        QueryExplain {
+            plan: "collection_scan",
+            index_name: None,
+        }
     }
 
     /// Execute the query against an in-memory slice of documents.

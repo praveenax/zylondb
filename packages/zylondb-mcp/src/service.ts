@@ -229,9 +229,90 @@ export const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "zylon_remember",
+    description:
+      "Store an agent memory with optional TTL (episodic memory), embedding vector, tags, and supersedesId (marks old memory supersededBy).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        collection: { type: "string" },
+        id: { type: "string" },
+        content: { type: "string" },
+        embedding: { type: "array", items: { type: "number" } },
+        tags: { type: "array", items: { type: "string" } },
+        importance: { type: "number" },
+        ttlMs: { type: "number" },
+        supersedesId: { type: "string" },
+      },
+      required: ["content"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "zylon_link",
+    description:
+      "Create a typed, weighted, optional temporal graph edge between two document IDs.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        edgeCollection: { type: "string" },
+        from: { type: "string" },
+        to: { type: "string" },
+        type: { type: "string" },
+        weight: { type: "number" },
+        validFrom: { type: "number" },
+        validTo: { type: "number" },
+        properties: { type: "object" },
+      },
+      required: ["from", "to", "type"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "zylon_traverse",
+    description:
+      "Traverse typed graph edges from startId with cycle detection and optional temporal/weight filtering.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        edgeCollection: { type: "string" },
+        startId: { type: "string" },
+        direction: { type: "string", enum: ["out", "in", "both"] },
+        edgeTypes: { type: "array", items: { type: "string" } },
+        maxDepth: { type: "number" },
+        minWeight: { type: "number" },
+        activeAtMs: { type: "number" },
+      },
+      required: ["startId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "zylon_explain",
+    description: "Inspect query execution plan (index hit vs collection scan) without running full scan.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        collection: { type: "string" },
+        where: { type: "object" },
+        sortField: { type: "string" },
+        limit: { type: "number" },
+      },
+      required: ["collection"],
+      additionalProperties: false,
+    },
+  },
 ] as const;
 
-const READ_ONLY_TOOLS = new Set(["zylon_stats", "zylon_get", "zylon_query", "zylon_recall"]);
+const READ_ONLY_TOOLS = new Set([
+  "zylon_stats",
+  "zylon_get",
+  "zylon_query",
+  "zylon_recall",
+  "zylon_traverse",
+  "zylon_explain",
+]);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -258,10 +339,26 @@ function requireVersionNumber(value: unknown, field = "expectedVersion"): number
 export interface ZylonMcpServiceOptions {
   dbPath: string;
   openOptions?: OpenOptions;
+  enableAudit?: boolean;
 }
 
 export interface RequestContext {
   readOnly?: boolean;
+  namespace?: string;
+}
+
+const AUDIT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+function scopeCollection(name: string, context?: RequestContext): string {
+  const ns = context?.namespace?.trim();
+  return ns ? `${ns}__${name}` : name;
+}
+
+function unscopeCollections(names: string[], context?: RequestContext): string[] {
+  const ns = context?.namespace?.trim();
+  if (!ns) return names;
+  const prefix = `${ns}__`;
+  return names.filter((n) => n.startsWith(prefix)).map((n) => n.slice(prefix.length));
 }
 
 /**
@@ -273,12 +370,14 @@ export class ZylonMcpService {
   private readonly db: ZylonDB;
   private readonly queue = new OperationQueue();
   private readonly mutationListeners = new Set<(uris: string[]) => void>();
+  private readonly enableAudit: boolean;
   readonly dbPath: string;
   private closed = false;
 
-  private constructor(db: ZylonDB, dbPath: string) {
+  private constructor(db: ZylonDB, dbPath: string, enableAudit: boolean) {
     this.db = db;
     this.dbPath = dbPath;
+    this.enableAudit = enableAudit;
   }
 
   static async open(options: ZylonMcpServiceOptions): Promise<ZylonMcpService> {
@@ -287,7 +386,7 @@ export class ZylonMcpService {
     }
     const resolvedPath = resolve(options.dbPath);
     const db = await ZylonDB.open(resolvedPath, options.openOptions);
-    return new ZylonMcpService(db, resolvedPath);
+    return new ZylonMcpService(db, resolvedPath, options.enableAudit === true);
   }
 
   get pendingOperations(): number {
@@ -363,7 +462,8 @@ export class ZylonMcpService {
             },
           };
         case "resources/list": {
-          const cols = await this.enqueueOp("read", () => this.db.collections());
+          const allCols = await this.enqueueOp("read", () => this.db.collections());
+          const cols = unscopeCollections(allCols, context);
           const resources = [
             {
               uri: "zylon://stats",
@@ -383,7 +483,7 @@ export class ZylonMcpService {
           if (uri === "zylon://stats") {
             const data = await this.enqueueOp("read", async () => ({
               stats: await this.db.stats(),
-              collections: await this.db.collections(),
+              collections: unscopeCollections(await this.db.collections(), context),
             }));
             return {
               jsonrpc: "2.0",
@@ -396,10 +496,11 @@ export class ZylonMcpService {
             };
           }
           if (uri.startsWith("zylon://collections/")) {
-            const colName = uri.slice("zylon://collections/".length);
-            if (!colName) {
+            const rawName = uri.slice("zylon://collections/".length);
+            if (!rawName) {
               throw new McpServiceError("INVALID_INPUT", "Invalid collection URI", -32602);
             }
+            const colName = scopeCollection(rawName, context);
             const count = await this.enqueueOp("read", () =>
               this.db.collection(colName).count()
             );
@@ -411,7 +512,7 @@ export class ZylonMcpService {
                   {
                     uri,
                     mimeType: "application/json",
-                    text: JSON.stringify({ collection: colName, count }, null, 2),
+                    text: JSON.stringify({ collection: rawName, count }, null, 2),
                   },
                 ],
               },
@@ -430,7 +531,20 @@ export class ZylonMcpService {
             );
           }
           const args = isPlainObject(params.arguments) ? params.arguments : {};
-          const data = await this.dispatchTool(name, args);
+          const data = await this.dispatchTool(name, args, context);
+          if (this.enableAudit && !READ_ONLY_TOOLS.has(name)) {
+            const auditCol = scopeCollection("_audit", context);
+            await this.enqueueOp("write", () =>
+              this.db.collection(auditCol).insertWithTtl(
+                {
+                  tool: name,
+                  namespace: context?.namespace ?? "default",
+                  timestampMs: Date.now(),
+                },
+                AUDIT_TTL_MS
+              )
+            );
+          }
           return {
             jsonrpc: "2.0",
             id,
@@ -485,7 +599,8 @@ export class ZylonMcpService {
 
   private async dispatchTool(
     name: string,
-    args: Record<string, unknown>
+    args: Record<string, unknown>,
+    context?: RequestContext
   ): Promise<unknown> {
     if (args.dbPath !== undefined) {
       throw new McpServiceError(
@@ -499,17 +614,17 @@ export class ZylonMcpService {
       case "zylon_stats":
         return this.enqueueOp("read", async () => ({
           stats: await this.db.stats(),
-          collections: await this.db.collections(),
+          collections: unscopeCollections(await this.db.collections(), context),
         }));
 
       case "zylon_get": {
-        const col = requireNonEmptyString(args.collection, "collection");
+        const col = scopeCollection(requireNonEmptyString(args.collection, "collection"), context);
         const id = requireNonEmptyString(args.id, "id");
         return this.enqueueOp("read", () => this.db.collection(col).get(id));
       }
 
       case "zylon_insert": {
-        const col = requireNonEmptyString(args.collection, "collection");
+        const col = scopeCollection(requireNonEmptyString(args.collection, "collection"), context);
         if (!isPlainObject(args.document)) {
           throw new McpServiceError("INVALID_INPUT", "'document' must be a JSON object", -32602);
         }
@@ -530,7 +645,7 @@ export class ZylonMcpService {
       }
 
       case "zylon_update": {
-        const colName = requireNonEmptyString(args.collection, "collection");
+        const colName = scopeCollection(requireNonEmptyString(args.collection, "collection"), context);
         const id = requireNonEmptyString(args.id, "id");
         const expectedVersion = requireVersionNumber(args.expectedVersion, "expectedVersion");
         if (!isPlainObject(args.document)) {
@@ -568,7 +683,7 @@ export class ZylonMcpService {
       }
 
       case "zylon_delete": {
-        const colName = requireNonEmptyString(args.collection, "collection");
+        const colName = scopeCollection(requireNonEmptyString(args.collection, "collection"), context);
         const id = requireNonEmptyString(args.id, "id");
         const hasExpectedVersion = args.expectedVersion !== undefined;
         const expectedVersion = hasExpectedVersion
@@ -605,7 +720,7 @@ export class ZylonMcpService {
       }
 
       case "zylon_query": {
-        const col = requireNonEmptyString(args.collection, "collection");
+        const col = scopeCollection(requireNonEmptyString(args.collection, "collection"), context);
         const where = isPlainObject(args.where) ? args.where : {};
         const sortField = args.sortField ? String(args.sortField) : undefined;
         const sortOrder = args.sortOrder === "desc" ? "desc" : "asc";
@@ -626,7 +741,7 @@ export class ZylonMcpService {
         return this.enqueueOp("write", () => this.db.compact());
 
       case "zylon_patch": {
-        const colName = requireNonEmptyString(args.collection, "collection");
+        const colName = scopeCollection(requireNonEmptyString(args.collection, "collection"), context);
         const id = requireNonEmptyString(args.id, "id");
         if (!isPlainObject(args.patch)) {
           throw new McpServiceError("INVALID_INPUT", "'patch' must be a JSON object", -32602);
@@ -657,7 +772,11 @@ export class ZylonMcpService {
         if (!Array.isArray(args.ops)) {
           throw new McpServiceError("INVALID_INPUT", "'ops' must be an array", -32602);
         }
-        const ops = args.ops as TxOp[];
+        const ops = (args.ops as TxOp[]).map((op) =>
+          isPlainObject(op) && typeof op.collection === "string"
+            ? { ...op, collection: scopeCollection(op.collection, context) }
+            : op
+        );
         const touchedCollections = new Set<string>();
         for (const op of ops) {
           if (isPlainObject(op) && typeof op.collection === "string") {
@@ -672,7 +791,7 @@ export class ZylonMcpService {
       }
 
       case "zylon_create_index": {
-        const colName = requireNonEmptyString(args.collection, "collection");
+        const colName = scopeCollection(requireNonEmptyString(args.collection, "collection"), context);
         const indexName = requireNonEmptyString(args.name, "name");
         if (!Array.isArray(args.fields) || args.fields.length === 0) {
           throw new McpServiceError("INVALID_INPUT", "'fields' must be a non-empty array", -32602);
@@ -703,7 +822,7 @@ export class ZylonMcpService {
       }
 
       case "zylon_recall": {
-        const colName = requireNonEmptyString(args.collection, "collection");
+        const colName = scopeCollection(requireNonEmptyString(args.collection, "collection"), context);
         const where = isPlainObject(args.where) ? args.where : {};
         const limit = typeof args.limit === "number" ? args.limit : 10;
 
@@ -733,7 +852,148 @@ export class ZylonMcpService {
             const query = requireNonEmptyString(args.textSearch.query, "textSearch.query");
             q = q.searchText(field, query);
           }
-          return q.limit(limit).get();
+          const seeds = await q.limit(limit).get();
+
+          if (isPlainObject(args.expandGraph)) {
+            const edgeCol = scopeCollection(
+              typeof args.expandGraph.edgeCollection === "string" &&
+                args.expandGraph.edgeCollection.trim()
+                ? args.expandGraph.edgeCollection
+                : "_edges",
+              context
+            );
+            const maxDepth =
+              typeof args.expandGraph.maxDepth === "number" ? args.expandGraph.maxDepth : 1;
+            const direction =
+              args.expandGraph.direction === "in" || args.expandGraph.direction === "both"
+                ? args.expandGraph.direction
+                : "out";
+            const seenIds = new Set<string>(seeds.map((d) => String(d._id)));
+            const expanded: Array<Record<string, unknown>> = [];
+            const edges: Array<Record<string, unknown>> = [];
+            for (const seed of seeds) {
+              const trav = await this.db.traverse({
+                edgeCollection: edgeCol,
+                startId: String(seed._id),
+                direction,
+                maxDepth,
+              });
+              edges.push(...trav.edges);
+              for (const nid of trav.nodeIds) {
+                if (!seenIds.has(nid)) {
+                  seenIds.add(nid);
+                  const neighbor = await this.db.collection(colName).get(nid);
+                  if (neighbor) expanded.push(neighbor);
+                }
+              }
+            }
+            return { seeds, expanded, edges };
+          }
+          return seeds;
+        });
+      }
+
+      case "zylon_remember": {
+        const rawCol =
+          typeof args.collection === "string" && args.collection.trim()
+            ? args.collection
+            : "_memories";
+        const colName = scopeCollection(rawCol, context);
+        const content = requireNonEmptyString(args.content, "content");
+        const doc: Record<string, unknown> = {
+          content,
+          createdAtMs: Date.now(),
+          ...(typeof args.id === "string" && args.id.trim() ? { _id: args.id } : {}),
+          ...(Array.isArray(args.embedding) ? { embedding: args.embedding } : {}),
+          ...(Array.isArray(args.tags) ? { tags: args.tags } : {}),
+          ...(typeof args.importance === "number" ? { importance: args.importance } : {}),
+        };
+        const ttlMs = typeof args.ttlMs === "number" && args.ttlMs >= 0 ? args.ttlMs : undefined;
+        const supersedesId =
+          typeof args.supersedesId === "string" && args.supersedesId.trim()
+            ? args.supersedesId
+            : undefined;
+
+        return this.enqueueOp("write", async () => {
+          const col = this.db.collection(colName);
+          const saved =
+            ttlMs !== undefined ? await col.insertWithTtl(doc, ttlMs) : await col.insert(doc);
+          if (supersedesId) {
+            await col.patch(supersedesId, { $set: { supersededBy: saved._id } });
+          }
+          this.emitMutation([colName]);
+          return saved;
+        });
+      }
+
+      case "zylon_link": {
+        const rawCol =
+          typeof args.edgeCollection === "string" && args.edgeCollection.trim()
+            ? args.edgeCollection
+            : "_edges";
+        const edgeCol = scopeCollection(rawCol, context);
+        const from = requireNonEmptyString(args.from, "from");
+        const to = requireNonEmptyString(args.to, "to");
+        const type = requireNonEmptyString(args.type, "type");
+        const edgeDoc: Record<string, unknown> = {
+          from,
+          to,
+          type,
+          weight: typeof args.weight === "number" ? args.weight : 1.0,
+          ...(typeof args.validFrom === "number" ? { validFrom: args.validFrom } : {}),
+          ...(typeof args.validTo === "number" ? { validTo: args.validTo } : {}),
+          ...(isPlainObject(args.properties) ? { properties: args.properties } : {}),
+        };
+        return this.enqueueOp("write", async () => {
+          const saved = await this.db.collection(edgeCol).insert(edgeDoc);
+          this.emitMutation([edgeCol]);
+          return saved;
+        });
+      }
+
+      case "zylon_traverse": {
+        const rawCol =
+          typeof args.edgeCollection === "string" && args.edgeCollection.trim()
+            ? args.edgeCollection
+            : "_edges";
+        const edgeCollection = scopeCollection(rawCol, context);
+        const startId = requireNonEmptyString(args.startId, "startId");
+        const direction =
+          args.direction === "in" || args.direction === "both" ? args.direction : "out";
+        const maxDepth = typeof args.maxDepth === "number" ? args.maxDepth : 2;
+        const minWeight = typeof args.minWeight === "number" ? args.minWeight : undefined;
+        const activeAtMs = typeof args.activeAtMs === "number" ? args.activeAtMs : undefined;
+        const edgeTypes = Array.isArray(args.edgeTypes)
+          ? args.edgeTypes.map((t) => requireNonEmptyString(t, "edgeType"))
+          : undefined;
+
+        return this.enqueueOp("read", () =>
+          this.db.traverse({
+            edgeCollection,
+            startId,
+            direction,
+            maxDepth,
+            ...(minWeight !== undefined ? { minWeight } : {}),
+            ...(activeAtMs !== undefined ? { activeAtMs } : {}),
+            ...(edgeTypes !== undefined ? { edgeTypes } : {}),
+          })
+        );
+      }
+
+      case "zylon_explain": {
+        const colName = scopeCollection(requireNonEmptyString(args.collection, "collection"), context);
+        const where = isPlainObject(args.where) ? args.where : {};
+        const sortField = args.sortField ? String(args.sortField) : undefined;
+        const limit = typeof args.limit === "number" ? args.limit : undefined;
+
+        return this.enqueueOp("read", async () => {
+          let q = this.db.collection(colName).query();
+          for (const [field, val] of Object.entries(where)) {
+            q = q.where(field).eq(val);
+          }
+          if (sortField) q = q.sort(sortField, "asc");
+          if (limit !== undefined) q = q.limit(limit);
+          return q.explain();
         });
       }
 

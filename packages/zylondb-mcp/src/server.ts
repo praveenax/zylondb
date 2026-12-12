@@ -32,6 +32,7 @@ interface CliOptions {
   token?: string;
   readOnlyToken?: string;
   proxyUrl?: string;
+  audit?: boolean;
 }
 
 function parseCliArgs(argv: string[]): CliOptions {
@@ -43,11 +44,14 @@ function parseCliArgs(argv: string[]): CliOptions {
   let token = process.env.ZYLON_MCP_TOKEN;
   let readOnlyToken = process.env.ZYLON_MCP_READ_ONLY_TOKEN;
   let proxyUrl = process.env.ZYLON_MCP_URL;
+  let audit = process.env.ZYLON_MCP_AUDIT === "true";
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--stdio") {
       mode = "stdio";
+    } else if (arg === "--audit") {
+      audit = true;
     } else if (arg === "--proxy" && argv[i + 1]) {
       mode = "proxy";
       proxyUrl = argv[++i];
@@ -66,7 +70,7 @@ function parseCliArgs(argv: string[]): CliOptions {
     }
   }
 
-  return { mode, dbPath, host, port, path, token, readOnlyToken, proxyUrl };
+  return { mode, dbPath, host, port, path, token, readOnlyToken, proxyUrl, audit };
 }
 
 async function runStdioService(service: ZylonMcpService): Promise<void> {
@@ -122,7 +126,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  const service = await ZylonMcpService.open({ dbPath: opts.dbPath });
+  const service = await ZylonMcpService.open({ dbPath: opts.dbPath, enableAudit: opts.audit });
 
   if (opts.mode === "stdio") {
     await runStdioService(service);

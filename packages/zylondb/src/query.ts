@@ -178,6 +178,17 @@ export class QueryBuilder<T extends Record<string, unknown>> {
     });
   }
 
+  async explain(): Promise<{ plan: string; indexName: string | null; collectionCount: number }> {
+    return nativeDispatch<{ plan: string; indexName: string | null; collectionCount: number }>(
+      this.handle,
+      "explain",
+      {
+        collection: this.collectionName,
+        spec: this.spec,
+      }
+    );
+  }
+
   async first(): Promise<T | null> {
     const prevLimit = this.spec.limit;
     this.spec.limit = 1;
