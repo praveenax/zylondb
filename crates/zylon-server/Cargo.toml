@@ -1,0 +1,10 @@
+[package]
+name = "zylon-server"
+version = "1.1.0"
+edition = "2024"
+license = "MIT"
+description = "Multi-client TCP/NDJSON server daemon for ZylonDB"
+
+[dependencies]
+zylon-node = { path = "../zylon-node" }
+zylon-storage = { path = "../zylon-storage" }

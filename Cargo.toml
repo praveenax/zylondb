@@ -6,5 +6,6 @@ members = [
     "crates/zylon-index",
     "crates/zylon-query",
     "crates/zylon-node",
-    "crates/zylon-ffi"
+    "crates/zylon-ffi",
+    "crates/zylon-server"
 ]

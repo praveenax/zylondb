@@ -58,6 +58,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "zylon-server"
+version = "1.1.0"
+dependencies = [
+ "zylon-node",
+ "zylon-storage",
+]
+
+[[package]]
 name = "zylon-storage"
 version = "1.1.0"
 dependencies = [
