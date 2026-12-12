@@ -7,7 +7,7 @@ use std::{
 use zylon_core::{SegmentedConfig, SyncPolicy};
 use zylon_index::{IndexDefinition, IndexError, IndexManager};
 use zylon_query::{Filter, Query, SortOrder, where_field};
-use zylon_storage::{Database, Document, Value};
+use zylon_storage::{Database, Document, Patch, Value};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BridgeError {
@@ -24,6 +24,9 @@ impl BridgeError {
     }
 
     pub fn from_io(err: &io::Error) -> Self {
+        if err.to_string().starts_with("VERSION_CONFLICT:") {
+            return Self::new("VERSION_CONFLICT", err.to_string());
+        }
         let code = match err.kind() {
             ErrorKind::WouldBlock => "LOCKED",
             ErrorKind::NotFound => "NOT_FOUND",
@@ -134,6 +137,8 @@ impl NativeEngine {
             "insertMany" => self.op_insert_many(&payload),
             "insertWithTtl" => self.op_insert_with_ttl(&payload),
             "upsert" => self.op_upsert(&payload),
+            "patch" => self.op_patch(&payload),
+            "commitTx" => self.op_commit_tx(&payload),
             "get" => self.op_get(&payload),
             "ttl" => self.op_ttl(&payload),
             "delete" => self.op_delete(&payload),
@@ -253,6 +258,166 @@ impl NativeEngine {
         Ok(saved.to_json())
     }
 
+    fn op_patch(&mut self, payload: &Value) -> Result<String, BridgeError> {
+        let col_name = req_str(payload, "collection")?;
+        let id = req_str(payload, "id")?;
+        let patch_val = payload
+            .as_object()
+            .and_then(|m| m.get("patch"))
+            .ok_or_else(|| BridgeError::new("INVALID_INPUT", "Missing 'patch' object"))?;
+        let patch = Patch::from_value(patch_val)
+            .map_err(|e| BridgeError::new("INVALID_INPUT", e.to_string()))?;
+        let expected_version = opt_i64(payload, "expectedVersion")?;
+
+        let db = self.db.as_mut().ok_or_else(|| BridgeError::new("CLOSED", "Database is closed"))?;
+        let mut col = db.collection(col_name).map_err(|e| BridgeError::from_io(&e))?;
+        let old_doc = col.get(id).map_err(|e| BridgeError::from_io(&e))?;
+        let updated = match expected_version {
+            Some(ver) => col.patch_if_version(id, ver, &patch),
+            None => col.patch(id, &patch),
+        }
+        .map_err(|e| BridgeError::from_io(&e))?;
+
+        let Some(saved) = updated else {
+            return Ok("null".to_string());
+        };
+        if let (Some(old), Some(idx_mgr)) = (old_doc, self.indexes.get_mut(col_name)) {
+            if let Err(err) = idx_mgr.on_update(&old, &saved) {
+                let _ = col.upsert(old);
+                return Err(BridgeError::from_index(&err));
+            }
+        }
+        Ok(saved.to_json())
+    }
+
+    fn op_commit_tx(&mut self, payload: &Value) -> Result<String, BridgeError> {
+        let ops = payload
+            .as_object()
+            .and_then(|m| m.get("ops"))
+            .and_then(Value::as_array)
+            .ok_or_else(|| BridgeError::new("INVALID_INPUT", "Missing 'ops' array"))?;
+
+        enum IndexChange {
+            Insert(String, Document),
+            Update(String, Document, Document),
+            Delete(String, Document),
+        }
+
+        let db = self.db.as_mut().ok_or_else(|| BridgeError::new("CLOSED", "Database is closed"))?;
+        let mut tx = db.begin_tx();
+        let mut results = Vec::with_capacity(ops.len());
+        let mut index_changes = Vec::new();
+
+        for item in ops {
+            let kind = req_str(item, "op")?;
+            let col_name = req_str(item, "collection")?;
+            match kind {
+                "insert" => {
+                    let doc = req_doc(item, "doc")?;
+                    let saved = tx.insert(col_name, doc).map_err(|e| BridgeError::from_io(&e))?;
+                    index_changes.push(IndexChange::Insert(col_name.to_string(), saved.clone()));
+                    results.push(Value::from(saved));
+                }
+                "upsert" => {
+                    let doc = req_doc(item, "doc")?;
+                    let old_doc = match doc.id() {
+                        Some(id) => tx.get(col_name, id).map_err(|e| BridgeError::from_io(&e))?,
+                        None => None,
+                    };
+                    let saved = tx.upsert(col_name, doc).map_err(|e| BridgeError::from_io(&e))?;
+                    match old_doc {
+                        Some(old) => index_changes.push(IndexChange::Update(
+                            col_name.to_string(),
+                            old,
+                            saved.clone(),
+                        )),
+                        None => {
+                            index_changes.push(IndexChange::Insert(col_name.to_string(), saved.clone()))
+                        }
+                    }
+                    results.push(Value::from(saved));
+                }
+                "patch" => {
+                    let id = req_str(item, "id")?;
+                    let patch_val = item
+                        .as_object()
+                        .and_then(|m| m.get("patch"))
+                        .ok_or_else(|| BridgeError::new("INVALID_INPUT", "Missing 'patch' object"))?;
+                    let patch = Patch::from_value(patch_val)
+                        .map_err(|e| BridgeError::new("INVALID_INPUT", e.to_string()))?;
+                    let expected_version = opt_i64(item, "expectedVersion")?;
+                    let old_doc = tx.get(col_name, id).map_err(|e| BridgeError::from_io(&e))?;
+                    let updated = match expected_version {
+                        Some(ver) => tx.patch_if_version(col_name, id, ver, &patch),
+                        None => tx.patch(col_name, id, &patch),
+                    }
+                    .map_err(|e| BridgeError::from_io(&e))?;
+                    match updated {
+                        Some(saved) => {
+                            if let Some(old) = old_doc {
+                                index_changes.push(IndexChange::Update(
+                                    col_name.to_string(),
+                                    old,
+                                    saved.clone(),
+                                ));
+                            }
+                            results.push(Value::from(saved));
+                        }
+                        None => results.push(Value::Null),
+                    }
+                }
+                "delete" => {
+                    let id = req_str(item, "id")?;
+                    let expected_version = opt_i64(item, "expectedVersion")?;
+                    let old_doc = tx.get(col_name, id).map_err(|e| BridgeError::from_io(&e))?;
+                    let deleted = match expected_version {
+                        Some(ver) => tx.delete_if_version(col_name, id, ver),
+                        None => tx.delete(col_name, id),
+                    }
+                    .map_err(|e| BridgeError::from_io(&e))?;
+                    if deleted {
+                        if let Some(old) = old_doc {
+                            index_changes.push(IndexChange::Delete(col_name.to_string(), old));
+                        }
+                    }
+                    results.push(Value::Bool(deleted));
+                }
+                other => {
+                    return Err(BridgeError::new(
+                        "INVALID_INPUT",
+                        format!("Unknown tx op '{other}'"),
+                    ));
+                }
+            }
+        }
+
+        tx.commit().map_err(|e| BridgeError::from_io(&e))?;
+
+        for change in index_changes {
+            match change {
+                IndexChange::Insert(col, doc) => {
+                    if let Some(idx_mgr) = self.indexes.get_mut(&col) {
+                        idx_mgr.on_insert(&doc).map_err(|e| BridgeError::from_index(&e))?;
+                    }
+                }
+                IndexChange::Update(col, old, new) => {
+                    if let Some(idx_mgr) = self.indexes.get_mut(&col) {
+                        idx_mgr
+                            .on_update(&old, &new)
+                            .map_err(|e| BridgeError::from_index(&e))?;
+                    }
+                }
+                IndexChange::Delete(col, old) => {
+                    if let Some(idx_mgr) = self.indexes.get_mut(&col) {
+                        idx_mgr.on_delete(&old);
+                    }
+                }
+            }
+        }
+
+        Ok(Value::Array(results).to_json())
+    }
+
     fn op_get(&mut self, payload: &Value) -> Result<String, BridgeError> {
         let col_name = req_str(payload, "collection")?;
         let id = req_str(payload, "id")?;
@@ -278,11 +443,16 @@ impl NativeEngine {
     fn op_delete(&mut self, payload: &Value) -> Result<String, BridgeError> {
         let col_name = req_str(payload, "collection")?;
         let id = req_str(payload, "id")?;
+        let expected_version = opt_i64(payload, "expectedVersion")?;
 
         let db = self.db.as_mut().ok_or_else(|| BridgeError::new("CLOSED", "Database is closed"))?;
         let mut col = db.collection(col_name).map_err(|e| BridgeError::from_io(&e))?;
         let old_doc = col.get(id).map_err(|e| BridgeError::from_io(&e))?;
-        let deleted = col.delete(id).map_err(|e| BridgeError::from_io(&e))?;
+        let deleted = match expected_version {
+            Some(ver) => col.delete_if_version(id, ver),
+            None => col.delete(id),
+        }
+        .map_err(|e| BridgeError::from_io(&e))?;
 
         if deleted {
             if let (Some(old), Some(idx_mgr)) = (old_doc, self.indexes.get_mut(col_name)) {
@@ -400,6 +570,17 @@ fn opt_str<'a>(obj: &'a Value, key: &str) -> Option<&'a str> {
     obj.as_object()
         .and_then(|m| m.get(key))
         .and_then(Value::as_str)
+}
+
+fn opt_i64(obj: &Value, key: &str) -> Result<Option<i64>, BridgeError> {
+    match obj.as_object().and_then(|m| m.get(key)) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Int(v)) => Ok(Some(*v)),
+        Some(_) => Err(BridgeError::new(
+            "INVALID_INPUT",
+            format!("Field '{key}' must be an integer"),
+        )),
+    }
 }
 
 fn req_doc(obj: &Value, key: &str) -> Result<Document, BridgeError> {

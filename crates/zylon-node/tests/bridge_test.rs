@@ -82,3 +82,47 @@ fn dispatches_crud_index_query_and_maps_errors() {
     let closed_err = engine.dispatch("count", r#"{"collection":"users"}"#).unwrap_err();
     assert_eq!(closed_err.code, "CLOSED");
 }
+
+#[test]
+fn dispatches_patch_version_cas_and_commit_tx() {
+    let dir = TempDir::new("bridge-tx");
+    let dir_str = dir.path().to_str().unwrap();
+
+    let mut engine = NativeEngine::open(dir_str).unwrap();
+
+    engine
+        .dispatch(
+            "insert",
+            r#"{"collection":"players","doc":{"_id":"p1","gold":100,"items":["dagger"]}}"#,
+        )
+        .unwrap();
+
+    let patched = engine
+        .dispatch(
+            "patch",
+            r#"{"collection":"players","id":"p1","expectedVersion":1,"patch":{"$inc":{"gold":25},"$push":{"items":"shield"}}}"#,
+        )
+        .unwrap();
+    assert!(patched.contains("\"gold\":125"));
+    assert!(patched.contains("\"_version\":2"));
+
+    let conflict = engine
+        .dispatch(
+            "patch",
+            r#"{"collection":"players","id":"p1","expectedVersion":1,"patch":{"$inc":{"gold":10}}}"#,
+        )
+        .unwrap_err();
+    assert_eq!(conflict.code, "VERSION_CONFLICT");
+
+    let tx_res = engine
+        .dispatch(
+            "commitTx",
+            r#"{"ops":[
+                {"op":"patch","collection":"players","id":"p1","expectedVersion":2,"patch":{"$inc":{"gold":-50}}},
+                {"op":"insert","collection":"inventory","doc":{"_id":"inv1","owner":"p1","item":"bow"}}
+            ]}"#,
+        )
+        .unwrap();
+    assert!(tx_res.contains("\"gold\":75"));
+    assert!(tx_res.contains("\"item\":\"bow\""));
+}

@@ -10,7 +10,7 @@ use std::{
 };
 
 use zylon_storage::{
-    Database, Document, FieldType, Schema, SchemaValidator, Value, generate_ulid,
+    Database, Document, FieldType, Patch, Schema, SchemaValidator, Value, generate_ulid,
 };
 
 static NEXT_DIR_ID: AtomicUsize = AtomicUsize::new(1);
@@ -244,4 +244,127 @@ fn enforces_schema_validation_hooks_and_ttl() {
     std::thread::sleep(Duration::from_millis(60));
     assert!(!sessions.contains(&temp_id));
     assert_eq!(sessions.get(&temp_id).unwrap(), None);
+}
+
+#[test]
+fn supports_version_cas_and_atomic_patch_operators() {
+    let dir = TempDir::new("patch_cas");
+    let mut db = Database::open(dir.path()).unwrap();
+    let mut players = db.collection("players").unwrap();
+
+    let created = players
+        .insert(
+            Document::new()
+                .set("_id", "p1")
+                .set("gold", 100)
+                .set("inventory", vec!["potion"])
+                .set("tempBuff", "haste"),
+        )
+        .unwrap();
+    assert_eq!(created.version(), Some(1));
+
+    // Apply partial patch: $inc, $set (nested), $push, $unset.
+    let patch = Patch::new()
+        .inc("gold", -25)
+        .inc("stats.xp", 50)
+        .set("location.zone", "forest")
+        .push("inventory", "sword")
+        .unset("tempBuff");
+    let patched = players.patch_if_version("p1", 1, &patch).unwrap().unwrap();
+    assert_eq!(patched.version(), Some(2));
+    assert_eq!(patched.get("gold").and_then(Value::as_i64), Some(75));
+    assert_eq!(patched.get("tempBuff"), None);
+    assert_eq!(
+        patched
+            .get("stats")
+            .and_then(Value::as_object)
+            .and_then(|m| m.get("xp"))
+            .and_then(Value::as_i64),
+        Some(50)
+    );
+    assert_eq!(
+        patched
+            .get("location")
+            .and_then(Value::as_object)
+            .and_then(|m| m.get("zone"))
+            .and_then(Value::as_str),
+        Some("forest")
+    );
+    assert_eq!(
+        patched.get("inventory").and_then(Value::as_array).map(|a| a.len()),
+        Some(2)
+    );
+
+    // Stale version fails with VERSION_CONFLICT.
+    let conflict = players.patch_if_version("p1", 1, &Patch::new().inc("gold", 10)).unwrap_err();
+    assert!(conflict.to_string().starts_with("VERSION_CONFLICT:"));
+
+    // Stale delete_if_version fails; matching version succeeds.
+    let del_conflict = players.delete_if_version("p1", 1).unwrap_err();
+    assert!(del_conflict.to_string().starts_with("VERSION_CONFLICT:"));
+    assert!(players.delete_if_version("p1", 2).unwrap());
+    assert_eq!(players.get("p1").unwrap(), None);
+}
+
+#[test]
+fn supports_multi_collection_acid_transactions() {
+    let dir = TempDir::new("tx");
+    let mut db = Database::open(dir.path()).unwrap();
+
+    {
+        let mut players = db.collection("players").unwrap();
+        players
+            .insert(Document::new().set("_id", "hero").set("gold", 200))
+            .unwrap();
+    }
+
+    // Rolled-back transaction leaves storage untouched.
+    {
+        let mut tx = db.begin_tx();
+        tx.patch("players", "hero", &Patch::new().inc("gold", -150))
+            .unwrap();
+        tx.insert(
+            "inventories",
+            Document::new().set("_id", "item-1").set("owner", "hero"),
+        )
+        .unwrap();
+        assert_eq!(
+            tx.get("players", "hero")
+                .unwrap()
+                .unwrap()
+                .get("gold")
+                .and_then(Value::as_i64),
+            Some(50)
+        );
+        tx.rollback();
+    }
+    assert_eq!(
+        db.collection("players")
+            .unwrap()
+            .get("hero")
+            .unwrap()
+            .unwrap()
+            .get("gold")
+            .and_then(Value::as_i64),
+        Some(200)
+    );
+    assert_eq!(db.collection("inventories").unwrap().get("item-1").unwrap(), None);
+
+    // Committed transaction persists all collections atomically.
+    {
+        let mut tx = db.begin_tx();
+        tx.patch_if_version("players", "hero", 1, &Patch::new().inc("gold", -150))
+            .unwrap();
+        tx.insert(
+            "inventories",
+            Document::new().set("_id", "item-1").set("owner", "hero"),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    let hero = db.collection("players").unwrap().get("hero").unwrap().unwrap();
+    assert_eq!(hero.get("gold").and_then(Value::as_i64), Some(50));
+    assert_eq!(hero.version(), Some(2));
+    assert!(db.collection("inventories").unwrap().contains("item-1"));
 }

@@ -160,8 +160,16 @@ impl Document {
         self.fields.get("_id").and_then(Value::as_str)
     }
 
+    pub fn version(&self) -> Option<i64> {
+        self.fields.get("_version").and_then(Value::as_i64)
+    }
+
     pub fn fields(&self) -> &BTreeMap<String, Value> {
         &self.fields
+    }
+
+    pub(crate) fn fields_mut(&mut self) -> &mut BTreeMap<String, Value> {
+        &mut self.fields
     }
 
     pub fn to_json(&self) -> String {

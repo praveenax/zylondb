@@ -94,7 +94,7 @@ impl SchemaValidator for Schema {
 
         if self.strict {
             for key in doc.fields().keys() {
-                if key == "_id" {
+                if key == "_id" || key == "_version" {
                     continue;
                 }
                 if !self.rules.iter().any(|r| &r.name == key) {
