@@ -30,6 +30,7 @@ interface CliOptions {
   port: number;
   path: string;
   token?: string;
+  readOnlyToken?: string;
   proxyUrl?: string;
 }
 
@@ -40,6 +41,7 @@ function parseCliArgs(argv: string[]): CliOptions {
   let port = Number(process.env.ZYLON_MCP_PORT ?? "3100");
   let path = process.env.ZYLON_MCP_PATH ?? "/mcp";
   let token = process.env.ZYLON_MCP_TOKEN;
+  let readOnlyToken = process.env.ZYLON_MCP_READ_ONLY_TOKEN;
   let proxyUrl = process.env.ZYLON_MCP_URL;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -59,10 +61,12 @@ function parseCliArgs(argv: string[]): CliOptions {
       path = argv[++i];
     } else if ((arg === "--token" || arg === "-t") && argv[i + 1]) {
       token = argv[++i];
+    } else if (arg === "--read-only-token" && argv[i + 1]) {
+      readOnlyToken = argv[++i];
     }
   }
 
-  return { mode, dbPath, host, port, path, token, proxyUrl };
+  return { mode, dbPath, host, port, path, token, readOnlyToken, proxyUrl };
 }
 
 async function runStdioService(service: ZylonMcpService): Promise<void> {
@@ -131,6 +135,7 @@ async function main(): Promise<void> {
     port: opts.port,
     path: opts.path,
     authToken: opts.token,
+    readOnlyToken: opts.readOnlyToken,
   });
 
   stderr.write(

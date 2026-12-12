@@ -25,7 +25,33 @@ export interface OpenOptions {
   syncIntervalMs?: number;
   maxSegmentBytes?: number;
   autoCompactThreshold?: number | null;
+  compression?: boolean;
+  encryptionKeyHex?: string;
 }
+
+export interface PatchSpec {
+  $set?: Record<string, unknown>;
+  $unset?: string[] | Record<string, unknown>;
+  $inc?: Record<string, number>;
+  $push?: Record<string, unknown>;
+}
+
+export type TxOp =
+  | { op: "insert"; collection: string; doc: DocumentRecord }
+  | { op: "upsert"; collection: string; doc: DocumentRecord }
+  | {
+      op: "patch";
+      collection: string;
+      id: string;
+      patch: PatchSpec;
+      expectedVersion?: number;
+    }
+  | {
+      op: "delete";
+      collection: string;
+      id: string;
+      expectedVersion?: number;
+    };
 
 export interface StorageStats {
   liveKeys: number;
@@ -87,11 +113,31 @@ export class Collection<T extends DocumentRecord = DocumentRecord> {
     });
   }
 
-  async delete(id: string): Promise<boolean> {
+  async delete(id: string, expectedVersion?: number): Promise<boolean> {
     return nativeDispatch<boolean>(this.handle, "delete", {
       collection: this.name,
       id,
+      ...(expectedVersion !== undefined ? { expectedVersion } : {}),
     });
+  }
+
+  async patch(
+    id: string,
+    patch: PatchSpec,
+    options?: { expectedVersion?: number }
+  ): Promise<(T & { _id: string; _version?: number }) | null> {
+    return nativeDispatch<(T & { _id: string; _version?: number }) | null>(
+      this.handle,
+      "patch",
+      {
+        collection: this.name,
+        id,
+        patch,
+        ...(options?.expectedVersion !== undefined
+          ? { expectedVersion: options.expectedVersion }
+          : {}),
+      }
+    );
   }
 
   async count(): Promise<number> {
@@ -156,6 +202,14 @@ export class ZylonDB {
 
   async collections(): Promise<string[]> {
     return nativeDispatch<string[]>(this.handle, "collections", {});
+  }
+
+  async commitTx(ops: TxOp[]): Promise<unknown[]> {
+    return nativeDispatch<unknown[]>(this.handle, "commitTx", { ops });
+  }
+
+  async checkpointIndexes(): Promise<void> {
+    nativeDispatch<boolean>(this.handle, "checkpointIndexes", {});
   }
 
   async close(): Promise<void> {

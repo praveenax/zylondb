@@ -128,3 +128,52 @@ test("resolves platform-specific prebuilt native binary names", () => {
   assert.equal(getPlatformBinaryName("darwin", "arm64"), "zylon_node.darwin-arm64.node");
   assert.equal(getPlatformBinaryName("linux", "x64"), "zylon_node.linux-x64.node");
 });
+
+test("supports atomic patch, VERSION_CONFLICT, and commitTx", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zylondb-sdk-phase-a-"));
+  try {
+    const db = await ZylonDB.open(dir, { compression: true, syncPolicy: "batch" });
+    const players = db.collection<{ _id?: string; _version?: number; gold: number; items: string[] }>(
+      "players"
+    );
+
+    const p1 = await players.insert({ _id: "hero", gold: 100, items: ["dagger"] });
+    const patched = await players.patch(
+      p1._id,
+      { $inc: { gold: 50 }, $push: { items: "shield" } },
+      { expectedVersion: 1 }
+    );
+    assert.equal(patched?.gold, 150);
+    assert.equal(patched?._version, 2);
+    assert.deepEqual(patched?.items, ["dagger", "shield"]);
+
+    await assert.rejects(
+      () => players.patch(p1._id, { $inc: { gold: 1 } }, { expectedVersion: 1 }),
+      (err: unknown) => err instanceof ZylonError && err.code === "VERSION_CONFLICT"
+    );
+
+    await db.commitTx([
+      {
+        op: "patch",
+        collection: "players",
+        id: "hero",
+        expectedVersion: 2,
+        patch: { $inc: { gold: -30 } },
+      },
+      {
+        op: "insert",
+        collection: "ledger",
+        doc: { playerId: "hero", delta: -30 },
+      },
+    ]);
+
+    const afterTx = await players.get("hero");
+    assert.equal(afterTx?.gold, 120);
+    assert.equal(afterTx?._version, 3);
+    assert.equal(await db.collection("ledger").count(), 1);
+
+    await db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

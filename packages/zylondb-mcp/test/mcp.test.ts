@@ -442,3 +442,115 @@ test("Stdio-to-service proxy forwards NDJSON requests over Streamable HTTP with 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Agent tools (zylon_patch, zylon_commit_tx, zylon_create_index), resources, and read-only token", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zylondb-mcp-agent-"));
+  const service = await ZylonMcpService.open({ dbPath: dir });
+  const rwToken = "rw-secret";
+  const roToken = "ro-secret";
+  const http = await startHttpMcpServer({
+    service,
+    host: "127.0.0.1",
+    port: 0,
+    authToken: rwToken,
+    readOnlyToken: roToken,
+  });
+
+  try {
+    // Write tool via read-write token: createIndex + insert + patch + commitTx.
+    const callRw = async (id: number, method: string, params?: Record<string, unknown>) => {
+      const res = await fetch(http.url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${rwToken}`,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+      });
+      return (await res.json()) as JsonRpcResponse;
+    };
+
+    const idxRes = await callRw(1, "tools/call", {
+      name: "zylon_create_index",
+      arguments: { collection: "memory", name: "idx_topic", fields: ["topic"], kind: "hash" },
+    });
+    assert.equal(parseToolJson<{ created: boolean }>(idxRes).created, true);
+
+    await callRw(2, "tools/call", {
+      name: "zylon_insert",
+      arguments: { collection: "memory", document: { _id: "m1", topic: "lore", hits: 1 } },
+    });
+
+    const patchRes = await callRw(3, "tools/call", {
+      name: "zylon_patch",
+      arguments: {
+        collection: "memory",
+        id: "m1",
+        expectedVersion: 1,
+        patch: { $inc: { hits: 2 }, $set: { verified: true } },
+      },
+    });
+    const patched = parseToolJson<{ hits: number; verified: boolean; _version: number }>(patchRes);
+    assert.equal(patched.hits, 3);
+    assert.equal(patched.verified, true);
+    assert.equal(patched._version, 2);
+
+    const txRes = await callRw(4, "tools/call", {
+      name: "zylon_commit_tx",
+      arguments: {
+        ops: [
+          {
+            op: "patch",
+            collection: "memory",
+            id: "m1",
+            expectedVersion: 2,
+            patch: { $inc: { hits: 1 } },
+          },
+          { op: "insert", collection: "audit", doc: { target: "m1", action: "hit" } },
+        ],
+      },
+    });
+    assert.equal(parseToolJson<{ results: unknown[] }>(txRes).results.length, 2);
+
+    // Read-only token can list resources, read resources, and call read tools,
+    // but cannot invoke write tools or see write tools in tools/list.
+    const callRo = async (id: number, method: string, params?: Record<string, unknown>) => {
+      const res = await fetch(http.url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${roToken}`,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+      });
+      return (await res.json()) as JsonRpcResponse;
+    };
+
+    const roTools = await callRo(10, "tools/list");
+    const toolNames = ((roTools.result as { tools: Array<{ name: string }> }).tools).map(
+      (t) => t.name
+    );
+    assert.deepEqual(toolNames.sort(), ["zylon_get", "zylon_query", "zylon_stats"]);
+
+    const roWrite = await callRo(11, "tools/call", {
+      name: "zylon_insert",
+      arguments: { collection: "memory", document: { topic: "hack" } },
+    });
+    assert.equal(roWrite.error?.code, -32003);
+
+    const resList = await callRo(12, "resources/list");
+    const uris = ((resList.result as { resources: Array<{ uri: string }> }).resources).map(
+      (r) => r.uri
+    );
+    assert.ok(uris.includes("zylon://stats"));
+    assert.ok(uris.includes("zylon://collections/memory"));
+
+    const resRead = await callRo(13, "resources/read", { uri: "zylon://collections/memory" });
+    const contents = (resRead.result as { contents: Array<{ text: string }> }).contents;
+    assert.equal(JSON.parse(contents[0].text).count, 1);
+  } finally {
+    await http.close();
+    await service.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

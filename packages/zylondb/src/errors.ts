@@ -5,6 +5,7 @@ export type ZylonErrorCode =
   | "INVALID_INPUT"
   | "CORRUPT_DATA"
   | "UNIQUE_VIOLATION"
+  | "VERSION_CONFLICT"
   | "IO_ERROR"
   | "CLOSED"
   | "NATIVE_ERROR";

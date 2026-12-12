@@ -14,6 +14,7 @@ export interface HttpMcpServerOptions {
   port?: number;
   path?: string;
   authToken?: string;
+  readOnlyToken?: string;
   maxBodyBytes?: number;
 }
 
@@ -43,13 +44,26 @@ function constantTimeTokenMatch(provided: string, expected: string): boolean {
   return timingSafeEqual(a, b);
 }
 
-function isAuthorized(req: IncomingMessage, authToken?: string): boolean {
-  if (!authToken) return true;
+function authorize(
+  req: IncomingMessage,
+  authToken?: string,
+  readOnlyToken?: string
+): { authorized: boolean; readOnly: boolean } {
+  if (!authToken && !readOnlyToken) {
+    return { authorized: true, readOnly: false };
+  }
   const header = req.headers.authorization;
-  if (typeof header !== "string") return false;
+  if (typeof header !== "string") return { authorized: false, readOnly: false };
   const match = /^Bearer\s+(.+)$/i.exec(header.trim());
-  if (!match) return false;
-  return constantTimeTokenMatch(match[1], authToken);
+  if (!match) return { authorized: false, readOnly: false };
+  const provided = match[1];
+  if (authToken && constantTimeTokenMatch(provided, authToken)) {
+    return { authorized: true, readOnly: false };
+  }
+  if (readOnlyToken && constantTimeTokenMatch(provided, readOnlyToken)) {
+    return { authorized: true, readOnly: true };
+  }
+  return { authorized: false, readOnly: false };
 }
 
 async function readBody(req: IncomingMessage, maxBytes: number): Promise<string> {
@@ -99,9 +113,10 @@ export async function startHttpMcpServer(
   const port = options.port ?? 3100;
   const mcpPath = options.path ?? "/mcp";
   const authToken = options.authToken?.trim() || undefined;
+  const readOnlyToken = options.readOnlyToken?.trim() || undefined;
   const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
 
-  if (!isLoopbackHost(host) && !authToken) {
+  if (!isLoopbackHost(host) && !authToken && !readOnlyToken) {
     throw new Error(
       `Refusing to bind to non-loopback host '${host}' without an authToken (--token or ZYLON_MCP_TOKEN)`
     );
@@ -109,6 +124,23 @@ export async function startHttpMcpServer(
 
   const sessions = new Set<string>();
   const sseClients = new Set<ServerResponse>();
+  const unsubscribeMutations = options.service.onMutation((uris) => {
+    if (sseClients.size === 0) return;
+    for (const uri of uris) {
+      const event =
+        "event: message\n" +
+        `data: ${JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/resources/updated",
+          params: { uri },
+        })}\n\n`;
+      for (const client of sseClients) {
+        if (!client.writableEnded) {
+          client.write(event);
+        }
+      }
+    }
+  });
 
   const server = createServer(async (req, res) => {
     const reqUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
@@ -123,7 +155,8 @@ export async function startHttpMcpServer(
       return;
     }
 
-    if (!isAuthorized(req, authToken)) {
+    const auth = authorize(req, authToken, readOnlyToken);
+    if (!auth.authorized) {
       sendJson(
         res,
         401,
@@ -231,7 +264,7 @@ export async function startHttpMcpServer(
 
     const responses: JsonRpcResponse[] = [];
     for (const msg of messages) {
-      const response = await options.service.handleRequest(msg);
+      const response = await options.service.handleRequest(msg, { readOnly: auth.readOnly });
       if (response) {
         responses.push(response);
       }
@@ -269,6 +302,7 @@ export async function startHttpMcpServer(
     host: addr.address,
     port: addr.port,
     close: async () => {
+      unsubscribeMutations();
       for (const client of sseClients) {
         client.end();
       }

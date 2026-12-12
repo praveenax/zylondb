@@ -1,5 +1,10 @@
 import { resolve } from "node:path";
-import { ZylonDB, type OpenOptions } from "../../zylondb/src/index.ts";
+import {
+  ZylonDB,
+  type OpenOptions,
+  type PatchSpec,
+  type TxOp,
+} from "../../zylondb/src/index.ts";
 import { OperationQueue, type OperationKind } from "./queue.ts";
 
 export interface JsonRpcRequest {
@@ -131,7 +136,66 @@ export const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "zylon_patch",
+    description:
+      "Atomically patch specific fields ($set, $unset, $inc, $push) on a document, optionally enforcing expectedVersion.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        collection: { type: "string" },
+        id: { type: "string" },
+        expectedVersion: { type: "number" },
+        patch: {
+          type: "object",
+          properties: {
+            $set: { type: "object" },
+            $unset: { type: "array", items: { type: "string" } },
+            $inc: { type: "object" },
+            $push: { type: "object" },
+          },
+          additionalProperties: false,
+        },
+      },
+      required: ["collection", "id", "patch"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "zylon_commit_tx",
+    description:
+      "Execute multiple insert, upsert, patch, or delete operations across collections as a single atomic ACID transaction.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ops: {
+          type: "array",
+          items: { type: "object" },
+        },
+      },
+      required: ["ops"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "zylon_create_index",
+    description: "Create a secondary B-Tree or Hash index on a collection.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        collection: { type: "string" },
+        name: { type: "string" },
+        fields: { type: "array", items: { type: "string" } },
+        kind: { type: "string", enum: ["btree", "hash"] },
+        unique: { type: "boolean" },
+      },
+      required: ["collection", "name", "fields"],
+      additionalProperties: false,
+    },
+  },
 ] as const;
+
+const READ_ONLY_TOOLS = new Set(["zylon_stats", "zylon_get", "zylon_query"]);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -160,6 +224,10 @@ export interface ZylonMcpServiceOptions {
   openOptions?: OpenOptions;
 }
 
+export interface RequestContext {
+  readOnly?: boolean;
+}
+
 /**
  * Long-lived ZylonDB MCP service that opens the configured database once,
  * serializes operations through a per-database queue, and enforces optimistic
@@ -168,6 +236,7 @@ export interface ZylonMcpServiceOptions {
 export class ZylonMcpService {
   private readonly db: ZylonDB;
   private readonly queue = new OperationQueue();
+  private readonly mutationListeners = new Set<(uris: string[]) => void>();
   readonly dbPath: string;
   private closed = false;
 
@@ -189,6 +258,25 @@ export class ZylonMcpService {
     return this.queue.pending;
   }
 
+  onMutation(listener: (uris: string[]) => void): () => void {
+    this.mutationListeners.add(listener);
+    return () => {
+      this.mutationListeners.delete(listener);
+    };
+  }
+
+  private emitMutation(collections: Iterable<string>): void {
+    if (this.mutationListeners.size === 0) return;
+    const uris = new Set<string>(["zylon://stats"]);
+    for (const col of collections) {
+      uris.add(`zylon://collections/${col}`);
+    }
+    const list = Array.from(uris);
+    for (const listener of this.mutationListeners) {
+      listener(list);
+    }
+  }
+
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
@@ -196,7 +284,10 @@ export class ZylonMcpService {
     await this.db.close();
   }
 
-  async handleRequest(req: JsonRpcRequest): Promise<JsonRpcResponse | null> {
+  async handleRequest(
+    req: JsonRpcRequest,
+    context?: RequestContext
+  ): Promise<JsonRpcResponse | null> {
     if (req.id === undefined) {
       return null; // Notification, no response required.
     }
@@ -218,7 +309,7 @@ export class ZylonMcpService {
             id,
             result: {
               protocolVersion,
-              capabilities: { tools: {} },
+              capabilities: { tools: {}, resources: { subscribe: true } },
               serverInfo: { name: "zylondb-mcp", version: "1.1.0" },
             },
           };
@@ -229,11 +320,79 @@ export class ZylonMcpService {
           return {
             jsonrpc: "2.0",
             id,
-            result: { tools: TOOLS },
+            result: {
+              tools: context?.readOnly
+                ? TOOLS.filter((t) => READ_ONLY_TOOLS.has(t.name))
+                : TOOLS,
+            },
           };
+        case "resources/list": {
+          const cols = await this.enqueueOp("read", () => this.db.collections());
+          const resources = [
+            {
+              uri: "zylon://stats",
+              name: "Database Statistics",
+              mimeType: "application/json",
+            },
+            ...cols.map((name) => ({
+              uri: `zylon://collections/${name}`,
+              name: `Collection: ${name}`,
+              mimeType: "application/json",
+            })),
+          ];
+          return { jsonrpc: "2.0", id, result: { resources } };
+        }
+        case "resources/read": {
+          const uri = requireNonEmptyString(req.params?.uri, "uri");
+          if (uri === "zylon://stats") {
+            const data = await this.enqueueOp("read", async () => ({
+              stats: await this.db.stats(),
+              collections: await this.db.collections(),
+            }));
+            return {
+              jsonrpc: "2.0",
+              id,
+              result: {
+                contents: [
+                  { uri, mimeType: "application/json", text: JSON.stringify(data, null, 2) },
+                ],
+              },
+            };
+          }
+          if (uri.startsWith("zylon://collections/")) {
+            const colName = uri.slice("zylon://collections/".length);
+            if (!colName) {
+              throw new McpServiceError("INVALID_INPUT", "Invalid collection URI", -32602);
+            }
+            const count = await this.enqueueOp("read", () =>
+              this.db.collection(colName).count()
+            );
+            return {
+              jsonrpc: "2.0",
+              id,
+              result: {
+                contents: [
+                  {
+                    uri,
+                    mimeType: "application/json",
+                    text: JSON.stringify({ collection: colName, count }, null, 2),
+                  },
+                ],
+              },
+            };
+          }
+          throw new McpServiceError("NOT_FOUND", `Resource not found: ${uri}`, -32002);
+        }
         case "tools/call": {
           const params = req.params ?? {};
           const name = String(params.name ?? "");
+          if (context?.readOnly && !READ_ONLY_TOOLS.has(name)) {
+            throw new McpServiceError(
+              "FORBIDDEN",
+              `Read-only token cannot invoke write tool '${name}'`,
+              -32003
+            );
+          }
           const args = isPlainObject(params.arguments) ? params.arguments : {};
           const data = await this.dispatchTool(name, args);
           return {
@@ -327,7 +486,11 @@ export class ZylonMcpService {
           );
         }
         const docToInsert = { ...rawDoc, _version: 1 };
-        return this.enqueueOp("write", () => this.db.collection(col).insert(docToInsert));
+        return this.enqueueOp("write", async () => {
+          const res = await this.db.collection(col).insert(docToInsert);
+          this.emitMutation([col]);
+          return res;
+        });
       }
 
       case "zylon_update": {
@@ -362,7 +525,9 @@ export class ZylonMcpService {
           const nextDoc = merge
             ? { ...existing, ...incomingDoc, _id: id, _version: currentVersion + 1 }
             : { ...incomingDoc, _id: id, _version: currentVersion + 1 };
-          return col.upsert(nextDoc);
+          const res = await col.upsert(nextDoc);
+          this.emitMutation([colName]);
+          return res;
         });
       }
 
@@ -396,6 +561,9 @@ export class ZylonMcpService {
             }
           }
           const deleted = await col.delete(id);
+          if (deleted) {
+            this.emitMutation([colName]);
+          }
           return { deleted };
         });
       }
@@ -420,6 +588,74 @@ export class ZylonMcpService {
 
       case "zylon_compact":
         return this.enqueueOp("write", () => this.db.compact());
+
+      case "zylon_patch": {
+        const colName = requireNonEmptyString(args.collection, "collection");
+        const id = requireNonEmptyString(args.id, "id");
+        if (!isPlainObject(args.patch)) {
+          throw new McpServiceError("INVALID_INPUT", "'patch' must be a JSON object", -32602);
+        }
+        const expectedVersion =
+          args.expectedVersion !== undefined
+            ? requireVersionNumber(args.expectedVersion, "expectedVersion")
+            : undefined;
+        const patch = args.patch as PatchSpec;
+
+        return this.enqueueOp("write", async () => {
+          const updated = await this.db
+            .collection(colName)
+            .patch(id, patch, expectedVersion !== undefined ? { expectedVersion } : undefined);
+          if (!updated) {
+            throw new McpServiceError(
+              "NOT_FOUND",
+              `Document '${id}' not found in collection '${colName}'`,
+              -32002
+            );
+          }
+          this.emitMutation([colName]);
+          return updated;
+        });
+      }
+
+      case "zylon_commit_tx": {
+        if (!Array.isArray(args.ops)) {
+          throw new McpServiceError("INVALID_INPUT", "'ops' must be an array", -32602);
+        }
+        const ops = args.ops as TxOp[];
+        const touchedCollections = new Set<string>();
+        for (const op of ops) {
+          if (isPlainObject(op) && typeof op.collection === "string") {
+            touchedCollections.add(op.collection);
+          }
+        }
+        return this.enqueueOp("write", async () => {
+          const results = await this.db.commitTx(ops);
+          this.emitMutation(touchedCollections);
+          return { results };
+        });
+      }
+
+      case "zylon_create_index": {
+        const colName = requireNonEmptyString(args.collection, "collection");
+        const indexName = requireNonEmptyString(args.name, "name");
+        if (!Array.isArray(args.fields) || args.fields.length === 0) {
+          throw new McpServiceError("INVALID_INPUT", "'fields' must be a non-empty array", -32602);
+        }
+        const fields = args.fields.map((f) => requireNonEmptyString(f, "field"));
+        const kind = args.kind === "hash" ? "hash" : "btree";
+        const unique = args.unique === true;
+
+        return this.enqueueOp("write", async () => {
+          await this.db.collection(colName).createIndex({
+            name: indexName,
+            fields,
+            kind,
+            unique,
+          });
+          this.emitMutation([colName]);
+          return { created: true, collection: colName, name: indexName };
+        });
+      }
 
       default:
         throw new McpServiceError("UNKNOWN_TOOL", `Unknown tool '${name}'`, -32601);
