@@ -44,3 +44,4 @@ Desktop.ini
 .idea/
 *.swp
 *~
+/examples/python-sample/data
