@@ -28,3 +28,7 @@ Set `BENCH_COUNT` to adjust dataset size (default: `300`):
 $env:BENCH_COUNT = "1000"
 node --no-warnings benchmarks\compare.ts
 ```
+
+## 3. Recorded Results
+
+See [RESULTS.md](RESULTS.md) for historical benchmark runs and tracked performance changes.

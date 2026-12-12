@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { ZylonDB } from "../packages/zylondb/src/index.ts";
+import { nativeClose, nativeDispatch, nativeOpen } from "../packages/zylondb/src/native.ts";
 
 function percentile(sorted: number[], p: number): number {
   if (sorted.length === 0) return 0;
@@ -81,6 +82,78 @@ async function main(): Promise<void> {
     report("range query (limit 10)", queryLatencies, performance.now() - queryStart);
 
     await db.close();
+
+    // 4. Phase 1-3 Game Features (Batch sync: patch, commitTx, compression + encryption)
+    const gameDir = mkdtempSync(join(tmpdir(), "zylondb-game-bench-"));
+    try {
+      const hexKey = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+      const handle = nativeOpen(gameDir, {
+        syncPolicy: "batch",
+        compression: true,
+        encryptionKeyHex: hexKey,
+      });
+
+      const playerIds: string[] = [];
+      for (let i = 0; i < count; i++) {
+        const doc = nativeDispatch<{ _id: string }>(handle, "insert", {
+          collection: "players",
+          doc: { _id: `p-${i}`, gold: 100, xp: 0, bio: "player_profile_".repeat(12) },
+        });
+        playerIds.push(doc._id);
+      }
+
+      const patchLatencies: number[] = [];
+      const patchStart = performance.now();
+      for (let i = 0; i < count; i++) {
+        const t0 = performance.now();
+        nativeDispatch(handle, "patch", {
+          collection: "players",
+          id: playerIds[i],
+          expectedVersion: 1,
+          patch: { $inc: { gold: -10, xp: 50 } },
+        });
+        patchLatencies.push(performance.now() - t0);
+      }
+      report("patch + CAS (enc+comp)", patchLatencies, performance.now() - patchStart);
+
+      const txLatencies: number[] = [];
+      const txIterations = Math.min(100, count);
+      const txStart = performance.now();
+      for (let i = 0; i < txIterations; i++) {
+        const t0 = performance.now();
+        nativeDispatch(handle, "commitTx", {
+          ops: [
+            {
+              op: "patch",
+              collection: "players",
+              id: playerIds[i],
+              expectedVersion: 2,
+              patch: { $inc: { gold: -5 } },
+            },
+            {
+              op: "insert",
+              collection: "inventory",
+              doc: { owner: playerIds[i], item: "potion" },
+            },
+          ],
+        });
+        txLatencies.push(performance.now() - t0);
+      }
+      report("commitTx (2-col, enc)", txLatencies, performance.now() - txStart);
+
+      const encGetLatencies: number[] = [];
+      const encGetStart = performance.now();
+      for (const id of playerIds) {
+        const t0 = performance.now();
+        nativeDispatch(handle, "get", { collection: "players", id });
+        encGetLatencies.push(performance.now() - t0);
+      }
+      report("get (enc+comp)", encGetLatencies, performance.now() - encGetStart);
+
+      nativeClose(handle);
+    } finally {
+      rmSync(gameDir, { recursive: true, force: true });
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
