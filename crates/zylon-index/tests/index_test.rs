@@ -156,3 +156,38 @@ fn supports_compound_indexes_and_unique_constraints() {
         vec!["u3".to_string()]
     );
 }
+
+#[test]
+fn saves_and_loads_indexes_from_disk() {
+    let mut manager = IndexManager::new();
+    let u1 = user_doc("u1", "Alice", "alice@example.com", 28, "Chennai");
+    let u2 = user_doc("u2", "Bob", "bob@example.com", 35, "Bengaluru");
+    manager
+        .create_index(
+            IndexDefinition::btree("idx_age", vec!["age".to_string()]),
+            &[u1.clone(), u2.clone()],
+        )
+        .unwrap();
+    manager
+        .create_index(
+            IndexDefinition::hash("idx_email", vec!["email".to_string()]).unique(true),
+            &[u1, u2],
+        )
+        .unwrap();
+
+    let path = std::env::temp_dir().join(format!("zylon-idx-persist-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    manager.save_to_file(&path).unwrap();
+
+    let loaded = IndexManager::load_from_file(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    assert_eq!(loaded.list_indexes().len(), 2);
+    assert_eq!(
+        loaded.gte("idx_age", &IndexKey::from(30)).unwrap(),
+        vec!["u2".to_string()]
+    );
+    let dup = user_doc("u3", "Evil", "alice@example.com", 20, "Delhi");
+    let err = loaded.validate_inserts(&[dup]).unwrap_err();
+    assert!(matches!(err, IndexError::UniqueViolation { .. }));
+}

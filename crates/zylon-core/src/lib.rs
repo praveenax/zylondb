@@ -13,6 +13,7 @@ mod tests {
     }
 }
 
+pub(crate) mod compression;
 pub mod segmented;
 pub mod storage;
 

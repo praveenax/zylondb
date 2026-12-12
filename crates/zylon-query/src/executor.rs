@@ -1,7 +1,7 @@
 use std::{cmp::Ordering, io, ops::Bound};
 
 use zylon_index::{IndexKey, IndexKind, IndexManager};
-use zylon_storage::{Collection, Document, Value};
+use zylon_storage::{Document, DocumentSource, Value};
 
 use crate::ast::{CompareOp, Filter, SortOrder, SortSpec};
 
@@ -139,10 +139,10 @@ impl Query {
         }
     }
 
-    /// Execute the query against a `Collection`, using `IndexManager` when applicable.
-    pub fn execute_with_collection(
+    /// Execute the query against a `Collection` or `ReadCollection`, using `IndexManager` when applicable.
+    pub fn execute_with_collection<C: DocumentSource>(
         &self,
-        collection: &Collection<'_>,
+        collection: &C,
         indexes: Option<&IndexManager>,
     ) -> io::Result<Vec<Document>> {
         if let Some(indexes) = indexes {
@@ -154,23 +154,24 @@ impl Query {
         let candidates = match (indexes, &self.filter) {
             (Some(idx_mgr), Some(filter)) => {
                 if let Some(ids) = try_index_candidates(idx_mgr, filter) {
+                    let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
                     collection
-                        .get_many(&ids)?
+                        .get_many_docs(&id_refs)?
                         .into_iter()
                         .flatten()
                         .collect()
                 } else {
-                    collection.all()?
+                    collection.all_docs()?
                 }
             }
-            _ => collection.all()?,
+            _ => collection.all_docs()?,
         };
         Ok(self.execute(&candidates))
     }
 
-    fn execute_ordered_top_k(
+    fn execute_ordered_top_k<C: DocumentSource>(
         &self,
-        collection: &Collection<'_>,
+        collection: &C,
         indexes: &IndexManager,
     ) -> io::Result<Option<Vec<Document>>> {
         let Some(limit) = self.limit else {
@@ -245,7 +246,7 @@ impl Query {
                 if batch_ids.is_empty() {
                     break;
                 }
-                for doc in collection.get_many(&batch_ids)?.into_iter().flatten() {
+                for doc in collection.get_many_docs(&batch_ids)?.into_iter().flatten() {
                     docs.push(doc);
                 }
             }
@@ -265,7 +266,7 @@ impl Query {
                 if chunk_ids.is_empty() {
                     break;
                 }
-                for doc in collection.get_many(&chunk_ids)?.into_iter().flatten() {
+                for doc in collection.get_many_docs(&chunk_ids)?.into_iter().flatten() {
                     if !self.matches(&doc) {
                         continue;
                     }

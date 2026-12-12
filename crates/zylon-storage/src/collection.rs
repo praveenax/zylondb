@@ -42,6 +42,15 @@ impl Database {
         })
     }
 
+    /// Open a shared, read-only view of a collection for concurrent readers.
+    pub fn read_collection(&self, name: &str) -> io::Result<ReadCollection<'_>> {
+        validate_collection_name(name)?;
+        Ok(ReadCollection {
+            name: name.to_string(),
+            engine: &self.engine,
+        })
+    }
+
     pub fn collection_with_validator(
         &mut self,
         name: &str,
@@ -447,6 +456,131 @@ pub(crate) fn validate_collection_name(name: &str) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Shared read-only document source implemented by both [`Collection`] and [`ReadCollection`].
+pub trait DocumentSource {
+    fn get_many_docs(&self, ids: &[&str]) -> io::Result<Vec<Option<Document>>>;
+    fn all_docs(&self) -> io::Result<Vec<Document>>;
+}
+
+impl DocumentSource for Collection<'_> {
+    fn get_many_docs(&self, ids: &[&str]) -> io::Result<Vec<Option<Document>>> {
+        self.get_many(ids)
+    }
+
+    fn all_docs(&self) -> io::Result<Vec<Document>> {
+        self.all()
+    }
+}
+
+/// Read-only handle to a namespaced collection, allowing concurrent reads via `&Database`.
+pub struct ReadCollection<'a> {
+    name: String,
+    engine: &'a SegmentedStorageEngine,
+}
+
+impl<'a> ReadCollection<'a> {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn doc_key(&self, id: &str) -> io::Result<String> {
+        if id.is_empty() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "Document ID cannot be empty",
+            ));
+        }
+        Ok(format!("{}:{id}", self.name))
+    }
+
+    fn prefix(&self) -> String {
+        format!("{}:", self.name)
+    }
+
+    pub fn get(&self, id: &str) -> io::Result<Option<Document>> {
+        let Some(raw) = self.get_raw(id)? else {
+            return Ok(None);
+        };
+        let doc = Document::from_json(&raw)
+            .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?;
+        Ok(Some(doc))
+    }
+
+    pub fn get_raw(&self, id: &str) -> io::Result<Option<String>> {
+        let key = self.doc_key(id)?;
+        self.engine.get(&key)
+    }
+
+    pub fn get_many<S: AsRef<str>>(&self, ids: &[S]) -> io::Result<Vec<Option<Document>>> {
+        let raw_list = self.get_many_raw(ids)?;
+        let mut docs = Vec::with_capacity(raw_list.len());
+        for raw_opt in raw_list {
+            match raw_opt {
+                Some(raw) => {
+                    let doc = Document::from_json(&raw)
+                        .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?;
+                    docs.push(Some(doc));
+                }
+                None => docs.push(None),
+            }
+        }
+        Ok(docs)
+    }
+
+    pub fn get_many_raw<S: AsRef<str>>(&self, ids: &[S]) -> io::Result<Vec<Option<String>>> {
+        let mut keys = Vec::with_capacity(ids.len());
+        for id in ids {
+            keys.push(self.doc_key(id.as_ref())?);
+        }
+        self.engine.get_many(&keys)
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.doc_key(id)
+            .is_ok_and(|key| self.engine.contains_key(&key))
+    }
+
+    pub fn ttl(&self, id: &str) -> io::Result<Option<Duration>> {
+        let key = self.doc_key(id)?;
+        Ok(self.engine.ttl(&key))
+    }
+
+    pub fn ids(&self) -> Vec<String> {
+        let prefix = self.prefix();
+        self.engine
+            .keys()
+            .into_iter()
+            .filter_map(|k| k.strip_prefix(&prefix).map(str::to_string))
+            .collect()
+    }
+
+    pub fn count(&self) -> usize {
+        self.ids().len()
+    }
+
+    pub fn all(&self) -> io::Result<Vec<Document>> {
+        let prefix = self.prefix();
+        let pairs = self.engine.scan_prefix(&prefix)?;
+        let mut docs = Vec::with_capacity(pairs.len());
+        for (_, raw) in pairs {
+            let doc = Document::from_json(&raw)
+                .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?;
+            docs.push(doc);
+        }
+        Ok(docs)
+    }
+}
+
+impl DocumentSource for ReadCollection<'_> {
+    fn get_many_docs(&self, ids: &[&str]) -> io::Result<Vec<Option<Document>>> {
+        self.get_many(ids)
+    }
+
+    fn all_docs(&self) -> io::Result<Vec<Document>> {
+        self.all()
+    }
 }
 
 pub(crate) fn version_conflict_error(

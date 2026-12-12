@@ -7,7 +7,7 @@ pub mod patch;
 pub mod schema;
 pub mod tx;
 
-pub use collection::{Collection, Database};
+pub use collection::{Collection, Database, DocumentSource, ReadCollection};
 pub use document::{Document, DocumentError, Value};
 pub use id::generate_ulid;
 pub use patch::{Patch, PatchOp};

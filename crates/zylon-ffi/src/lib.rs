@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     ffi::{CStr, CString, c_char},
     sync::{
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -14,8 +14,8 @@ use zylon_storage::Value;
 
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 
-fn engines() -> &'static Mutex<HashMap<u64, NativeEngine>> {
-    static ENGINES: OnceLock<Mutex<HashMap<u64, NativeEngine>>> = OnceLock::new();
+fn engines() -> &'static Mutex<HashMap<u64, Arc<RwLock<NativeEngine>>>> {
+    static ENGINES: OnceLock<Mutex<HashMap<u64, Arc<RwLock<NativeEngine>>>>> = OnceLock::new();
     ENGINES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -66,7 +66,10 @@ pub unsafe extern "C" fn zylon_open(
     match engine {
         Ok(e) => {
             let id = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-            engines().lock().expect("engines mutex").insert(id, e);
+            engines()
+                .lock()
+                .expect("engines mutex")
+                .insert(id, Arc::new(RwLock::new(e)));
             into_c_string(format!("{{\"ok\":true,\"handle\":{id}}}"))
         }
         Err(err) => into_c_string(error_json(&err)),
@@ -88,12 +91,21 @@ pub unsafe extern "C" fn zylon_dispatch(
         Err(err) => return into_c_string(error_json(&err)),
     };
 
-    let outcome = {
-        let mut guard = engines().lock().expect("engines mutex");
-        match guard.get_mut(&handle) {
-            Some(engine) => engine.dispatch(&op_str, &payload_str),
-            None => Err(BridgeError::new("CLOSED", "Database handle is closed")),
+    let handle_lock = {
+        let guard = engines().lock().expect("engines mutex");
+        guard.get(&handle).cloned()
+    };
+
+    let outcome = match handle_lock {
+        Some(engine_lock) if NativeEngine::is_read_op(&op_str) => {
+            let engine = engine_lock.read().expect("engine rwlock poisoned");
+            engine.dispatch_read(&op_str, &payload_str)
         }
+        Some(engine_lock) => {
+            let mut engine = engine_lock.write().expect("engine rwlock poisoned");
+            engine.dispatch(&op_str, &payload_str)
+        }
+        None => Err(BridgeError::new("CLOSED", "Database handle is closed")),
     };
 
     let envelope = match outcome {
@@ -107,10 +119,13 @@ pub unsafe extern "C" fn zylon_dispatch(
 pub unsafe extern "C" fn zylon_close(handle: u64) -> *mut c_char {
     let removed = engines().lock().expect("engines mutex").remove(&handle);
     match removed {
-        Some(mut engine) => match engine.close() {
-            Ok(()) => into_c_string("{\"ok\":true}".to_string()),
-            Err(err) => into_c_string(error_json(&err)),
-        },
+        Some(engine_lock) => {
+            let mut engine = engine_lock.write().expect("engine rwlock poisoned");
+            match engine.close() {
+                Ok(()) => into_c_string("{\"ok\":true}".to_string()),
+                Err(err) => into_c_string(error_json(&err)),
+            }
+        }
         None => into_c_string("{\"ok\":true}".to_string()),
     }
 }

@@ -11,11 +11,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::storage::{
-    BatchOp, CompactionStats, DEFAULT_READ_CACHE_CAPACITY, FILE_HEADER_SIZE, FILE_MAGIC,
-    FILE_VERSION, OP_DELETE, OP_PUT, OP_PUT_TTL, ReadCache, StorageStats, SyncPolicy, WriteBatch,
-    compute_expires_at_ms, encode_record, encode_record_into, initialize_or_validate_header, is_expired,
-    lock_exclusive, now_ms, read_record_value, read_record_value_with_buf, scan_records,
+use crate::{
+    compression::compress_if_smaller,
+    storage::{
+        BatchOp, CompactionStats, DEFAULT_READ_CACHE_CAPACITY, FILE_HEADER_SIZE, FILE_MAGIC,
+        FILE_VERSION, OP_DELETE, OP_PUT, OP_PUT_TTL, ReadCache, StorageStats, SyncPolicy, WriteBatch,
+        compute_expires_at_ms, encode_record, encode_record_into, initialize_or_validate_header,
+        is_expired, lock_exclusive, now_ms, read_record_bytes, read_record_value_with_buf,
+        scan_records,
+    },
 };
 
 const DEFAULT_MAX_SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
@@ -29,6 +33,8 @@ pub struct SegmentedConfig {
     pub sync_policy: SyncPolicy,
     /// Optional number of sealed segments that triggers background compaction automatically.
     pub auto_compact_threshold: Option<usize>,
+    /// Enable transparent block compression for large record values.
+    pub compression: bool,
 }
 
 impl Default for SegmentedConfig {
@@ -37,6 +43,7 @@ impl Default for SegmentedConfig {
             max_segment_bytes: DEFAULT_MAX_SEGMENT_BYTES,
             sync_policy: SyncPolicy::Always,
             auto_compact_threshold: Some(DEFAULT_AUTO_COMPACT_THRESHOLD),
+            compression: false,
         }
     }
 }
@@ -264,10 +271,22 @@ impl SegmentedStorageEngine {
             pending: &self.pending_writers,
             notify: &self.sync_cv,
         };
+        let compressed = if self.config.compression && matches!(operation, OP_PUT | OP_PUT_TTL) {
+            compress_if_smaller(value)
+        } else {
+            None
+        };
+        let payload_bytes = compressed.as_deref().unwrap_or(value);
         let (should_auto_compact, sync_generation) = {
             let mut state = self.state.lock().expect("engine mutex poisoned");
             state.write_buf.clear();
-            encode_record_into(&mut state.write_buf, operation, key, value, expires_at_ms)?;
+            encode_record_into(
+                &mut state.write_buf,
+                operation,
+                key,
+                payload_bytes,
+                expires_at_ms,
+            )?;
             let record_size = state.write_buf.len() as u64;
             if state.active_size > FILE_HEADER_SIZE
                 && state.active_size.saturating_add(record_size) > self.config.max_segment_bytes
@@ -384,11 +403,17 @@ impl SegmentedStorageEngine {
                         } else {
                             OP_PUT
                         };
+                        let compressed = if self.config.compression {
+                            compress_if_smaller(value.as_bytes())
+                        } else {
+                            None
+                        };
+                        let payload_bytes = compressed.as_deref().unwrap_or(value.as_bytes());
                         encode_record_into(
                             &mut state.write_buf,
                             operation,
                             key.as_bytes(),
-                            value.as_bytes(),
+                            payload_bytes,
                             expires_at_ms,
                         )?;
                         expires_at_ms
@@ -780,7 +805,7 @@ fn run_sealed_compaction(state_arc: &Arc<Mutex<EngineState>>) -> io::Result<Comp
                     open_seg = Some((entry.segment_id, file));
                 }
                 let (_, seg_file) = open_seg.as_mut().expect("opened");
-                let value = read_record_value(seg_file, entry.offset, key_bytes)?;
+                let value = read_record_bytes(seg_file, entry.offset, key_bytes)?;
                 let operation = if entry.expires_at_ms.is_some() {
                     OP_PUT_TTL
                 } else {
@@ -789,7 +814,7 @@ fn run_sealed_compaction(state_arc: &Arc<Mutex<EngineState>>) -> io::Result<Comp
                 let record = encode_record(
                     operation,
                     key_bytes,
-                    value.as_bytes(),
+                    &value,
                     entry.expires_at_ms,
                 )?;
                 let record_size = record.len() as u64;

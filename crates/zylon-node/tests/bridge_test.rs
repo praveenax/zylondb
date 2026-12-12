@@ -126,3 +126,49 @@ fn dispatches_patch_version_cas_and_commit_tx() {
     assert!(tx_res.contains("\"gold\":75"));
     assert!(tx_res.contains("\"item\":\"bow\""));
 }
+
+#[test]
+fn persists_indexes_and_compression_across_reopen() {
+    let dir = TempDir::new("bridge-persist");
+    let dir_str = dir.path().to_str().unwrap();
+
+    {
+        let mut engine = NativeEngine::open_with_config(
+            dir_str,
+            r#"{"compression":true,"syncPolicy":"always"}"#,
+        )
+        .unwrap();
+
+        engine
+            .dispatch(
+                "createIndex",
+                r#"{"collection":"players","name":"idx_tag","fields":["tag"],"kind":"hash","unique":true}"#,
+            )
+            .unwrap();
+        engine
+            .dispatch(
+                "insert",
+                &format!(
+                    r#"{{"collection":"players","doc":{{"_id":"p1","tag":"hero-1","bio":"{}"}}}}"#,
+                    "long_bio_".repeat(20)
+                ),
+            )
+            .unwrap();
+        engine.close().unwrap();
+    }
+
+    let mut reopened = NativeEngine::open(dir_str).unwrap();
+    // Unique index was restored from _indexes.json without calling createIndex again.
+    let err = reopened
+        .dispatch(
+            "insert",
+            r#"{"collection":"players","doc":{"_id":"p2","tag":"hero-1"}}"#,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "UNIQUE_VIOLATION");
+
+    let got = reopened
+        .dispatch_read("get", r#"{"collection":"players","id":"p1"}"#)
+        .unwrap();
+    assert!(got.contains("long_bio_"));
+}

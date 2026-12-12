@@ -1,6 +1,8 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
+    fs,
     io::{self, ErrorKind},
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -52,6 +54,7 @@ impl BridgeError {
 }
 
 pub struct NativeEngine {
+    dir: PathBuf,
     db: Option<Database>,
     indexes: HashMap<String, IndexManager>,
 }
@@ -59,9 +62,12 @@ pub struct NativeEngine {
 impl NativeEngine {
     pub fn open(path: &str) -> Result<Self, BridgeError> {
         let db = Database::open(path).map_err(|e| BridgeError::from_io(&e))?;
+        let dir = PathBuf::from(path);
+        let indexes = load_all_indexes(&dir).map_err(|e| BridgeError::from_io(&e))?;
         Ok(Self {
+            dir,
             db: Some(db),
-            indexes: HashMap::new(),
+            indexes,
         })
     }
 
@@ -84,6 +90,9 @@ impl NativeEngine {
                         config.auto_compact_threshold = Some(n as usize);
                     }
                 }
+            }
+            if let Some(compression) = obj.get("compression").and_then(Value::as_bool) {
+                config.compression = compression;
             }
             if let Some(policy) = obj.get("syncPolicy").and_then(Value::as_str) {
                 config.sync_policy = match policy {
@@ -109,23 +118,57 @@ impl NativeEngine {
         }
 
         let db = Database::open_with_config(path, config).map_err(|e| BridgeError::from_io(&e))?;
+        let dir = PathBuf::from(path);
+        let indexes = load_all_indexes(&dir).map_err(|e| BridgeError::from_io(&e))?;
         Ok(Self {
+            dir,
             db: Some(db),
-            indexes: HashMap::new(),
+            indexes,
         })
     }
 
     pub fn close(&mut self) -> Result<(), BridgeError> {
         if let Some(mut db) = self.db.take() {
+            save_all_indexes(&self.dir, &self.indexes).map_err(|e| BridgeError::from_io(&e))?;
             db.sync().map_err(|e| BridgeError::from_io(&e))?;
         }
         Ok(())
+    }
+
+    fn db(&self) -> Result<&Database, BridgeError> {
+        self.db
+            .as_ref()
+            .ok_or_else(|| BridgeError::new("CLOSED", "Database is closed"))
     }
 
     fn db_mut(&mut self) -> Result<&mut Database, BridgeError> {
         self.db
             .as_mut()
             .ok_or_else(|| BridgeError::new("CLOSED", "Database is closed"))
+    }
+
+    /// Returns `true` if `op` only reads state and can run concurrently under a shared lock.
+    pub fn is_read_op(op: &str) -> bool {
+        matches!(op, "get" | "ttl" | "count" | "query" | "stats" | "collections")
+    }
+
+    /// Execute a read-only operation using only `&self`, enabling concurrent readers.
+    pub fn dispatch_read(&self, op: &str, payload_json: &str) -> Result<String, BridgeError> {
+        let payload = Value::from_json(payload_json)
+            .map_err(|e| BridgeError::new("INVALID_INPUT", e.to_string()))?;
+
+        match op {
+            "get" => self.op_get(&payload),
+            "ttl" => self.op_ttl(&payload),
+            "count" => self.op_count(&payload),
+            "query" => self.op_query(&payload),
+            "stats" => self.op_stats(),
+            "collections" => self.op_collections(),
+            _ => Err(BridgeError::new(
+                "INVALID_INPUT",
+                format!("Operation '{op}' requires write access or is unknown"),
+            )),
+        }
     }
 
     pub fn dispatch(&mut self, op: &str, payload_json: &str) -> Result<String, BridgeError> {
@@ -144,6 +187,7 @@ impl NativeEngine {
             "delete" => self.op_delete(&payload),
             "count" => self.op_count(&payload),
             "createIndex" => self.op_create_index(&payload),
+            "checkpointIndexes" => self.op_checkpoint_indexes(),
             "query" => self.op_query(&payload),
             "compact" => self.op_compact(),
             "stats" => self.op_stats(),
@@ -418,22 +462,22 @@ impl NativeEngine {
         Ok(Value::Array(results).to_json())
     }
 
-    fn op_get(&mut self, payload: &Value) -> Result<String, BridgeError> {
+    fn op_get(&self, payload: &Value) -> Result<String, BridgeError> {
         let col_name = req_str(payload, "collection")?;
         let id = req_str(payload, "id")?;
-        let db = self.db_mut()?;
-        let col = db.collection(col_name).map_err(|e| BridgeError::from_io(&e))?;
+        let db = self.db()?;
+        let col = db.read_collection(col_name).map_err(|e| BridgeError::from_io(&e))?;
         match col.get_raw(id).map_err(|e| BridgeError::from_io(&e))? {
             Some(raw_json) => Ok(raw_json),
             None => Ok("null".to_string()),
         }
     }
 
-    fn op_ttl(&mut self, payload: &Value) -> Result<String, BridgeError> {
+    fn op_ttl(&self, payload: &Value) -> Result<String, BridgeError> {
         let col_name = req_str(payload, "collection")?;
         let id = req_str(payload, "id")?;
-        let db = self.db_mut()?;
-        let col = db.collection(col_name).map_err(|e| BridgeError::from_io(&e))?;
+        let db = self.db()?;
+        let col = db.read_collection(col_name).map_err(|e| BridgeError::from_io(&e))?;
         match col.ttl(id).map_err(|e| BridgeError::from_io(&e))? {
             Some(dur) => Ok(dur.as_millis().to_string()),
             None => Ok("null".to_string()),
@@ -462,10 +506,10 @@ impl NativeEngine {
         Ok(if deleted { "true" } else { "false" }.to_string())
     }
 
-    fn op_count(&mut self, payload: &Value) -> Result<String, BridgeError> {
+    fn op_count(&self, payload: &Value) -> Result<String, BridgeError> {
         let col_name = req_str(payload, "collection")?;
-        let db = self.db_mut()?;
-        let col = db.collection(col_name).map_err(|e| BridgeError::from_io(&e))?;
+        let db = self.db()?;
+        let col = db.read_collection(col_name).map_err(|e| BridgeError::from_io(&e))?;
         Ok(col.count().to_string())
     }
 
@@ -512,10 +556,17 @@ impl NativeEngine {
         idx_mgr
             .create_index(def, &existing)
             .map_err(|e| BridgeError::from_index(&e))?;
+        save_all_indexes(&self.dir, &self.indexes).map_err(|e| BridgeError::from_io(&e))?;
         Ok("true".to_string())
     }
 
-    fn op_query(&mut self, payload: &Value) -> Result<String, BridgeError> {
+    fn op_checkpoint_indexes(&mut self) -> Result<String, BridgeError> {
+        let _ = self.db()?;
+        save_all_indexes(&self.dir, &self.indexes).map_err(|e| BridgeError::from_io(&e))?;
+        Ok("true".to_string())
+    }
+
+    fn op_query(&self, payload: &Value) -> Result<String, BridgeError> {
         let col_name = req_str(payload, "collection")?;
         let spec = payload
             .as_object()
@@ -524,8 +575,8 @@ impl NativeEngine {
         let query = parse_query(spec)?;
 
         let idx_mgr = self.indexes.get(col_name);
-        let db = self.db.as_mut().ok_or_else(|| BridgeError::new("CLOSED", "Database is closed"))?;
-        let col = db.collection(col_name).map_err(|e| BridgeError::from_io(&e))?;
+        let db = self.db()?;
+        let col = db.read_collection(col_name).map_err(|e| BridgeError::from_io(&e))?;
         let docs = query
             .execute_with_collection(&col, idx_mgr)
             .map_err(|e| BridgeError::from_io(&e))?;
@@ -543,8 +594,8 @@ impl NativeEngine {
         ))
     }
 
-    fn op_stats(&mut self) -> Result<String, BridgeError> {
-        let db = self.db_mut()?;
+    fn op_stats(&self) -> Result<String, BridgeError> {
+        let db = self.db()?;
         let stats = db.stats().map_err(|e| BridgeError::from_io(&e))?;
         Ok(format!(
             "{{\"liveKeys\":{},\"fileSize\":{},\"liveBytes\":{},\"reclaimableBytes\":{}}}",
@@ -552,11 +603,49 @@ impl NativeEngine {
         ))
     }
 
-    fn op_collections(&mut self) -> Result<String, BridgeError> {
-        let db = self.db_mut()?;
+    fn op_collections(&self) -> Result<String, BridgeError> {
+        let db = self.db()?;
         let names: Vec<Value> = db.collections().into_iter().map(Value::String).collect();
         Ok(Value::Array(names).to_json())
     }
+}
+
+fn index_checkpoint_path(dir: &Path) -> PathBuf {
+    dir.join("_indexes.json")
+}
+
+fn save_all_indexes(dir: &Path, indexes: &HashMap<String, IndexManager>) -> io::Result<()> {
+    let path = index_checkpoint_path(dir);
+    if indexes.is_empty() {
+        return Ok(());
+    }
+    let mut root = BTreeMap::new();
+    for (col, mgr) in indexes {
+        root.insert(col.clone(), mgr.to_value());
+    }
+    let tmp_path = path.with_extension("json.tmp");
+    fs::write(&tmp_path, Value::Object(root).to_json())?;
+    fs::rename(&tmp_path, &path)?;
+    Ok(())
+}
+
+fn load_all_indexes(dir: &Path) -> io::Result<HashMap<String, IndexManager>> {
+    let path = index_checkpoint_path(dir);
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(err) => return Err(err),
+    };
+    let val = Value::from_json(&raw)
+        .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "Expected object in _indexes.json"))?;
+    let mut map = HashMap::with_capacity(obj.len());
+    for (col, idx_val) in obj {
+        map.insert(col.clone(), IndexManager::from_value(idx_val)?);
+    }
+    Ok(map)
 }
 
 fn req_str<'a>(obj: &'a Value, key: &str) -> Result<&'a str, BridgeError> {

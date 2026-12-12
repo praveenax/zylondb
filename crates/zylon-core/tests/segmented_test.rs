@@ -41,6 +41,7 @@ fn rotates_segments_and_persists_across_reopen() {
         max_segment_bytes: 96,
         sync_policy: SyncPolicy::Always,
         auto_compact_threshold: None,
+        ..Default::default()
     };
 
     {
@@ -86,6 +87,7 @@ fn compacts_sealed_segments_in_background_without_clobbering_new_writes() {
         max_segment_bytes: 80,
         sync_policy: SyncPolicy::Batch,
         auto_compact_threshold: None,
+        ..Default::default()
     };
 
     let mut db = SegmentedStorageEngine::open(dir.path(), config.clone()).unwrap();
@@ -145,6 +147,7 @@ fn triggers_auto_background_compaction_and_supports_batch_and_scan() {
         max_segment_bytes: 90,
         sync_policy: SyncPolicy::Always,
         auto_compact_threshold: Some(2),
+        ..Default::default()
     };
 
     let mut db = SegmentedStorageEngine::open(dir.path(), config.clone()).unwrap();
@@ -172,4 +175,30 @@ fn triggers_auto_background_compaction_and_supports_batch_and_scan() {
 
     let sync_compact = db.compact().unwrap();
     assert!(sync_compact.records_kept <= 8);
+}
+
+#[test]
+fn compresses_large_values_and_persists_across_reopen() {
+    let dir = TempDir::new("compression");
+    let big_payload = format!("{{\"worldChunk\":\"{}\",\"tiles\":1024}}", "grass_tile_".repeat(120));
+
+    let compressed_config = SegmentedConfig {
+        compression: true,
+        sync_policy: SyncPolicy::Always,
+        ..Default::default()
+    };
+
+    {
+        let db = SegmentedStorageEngine::open(dir.path(), compressed_config.clone()).unwrap();
+        db.put("chunk:1", &big_payload).unwrap();
+        db.put("small:1", "ok").unwrap();
+        let stats = db.stats().unwrap();
+        assert!(stats.live_bytes < big_payload.len() as u64);
+        assert_eq!(db.get("chunk:1").unwrap(), Some(big_payload.clone()));
+        assert_eq!(db.get("small:1").unwrap(), Some("ok".to_string()));
+    }
+
+    let reopened = SegmentedStorageEngine::open(dir.path(), compressed_config).unwrap();
+    assert_eq!(reopened.get("chunk:1").unwrap(), Some(big_payload));
+    assert_eq!(reopened.get("small:1").unwrap(), Some("ok".to_string()));
 }

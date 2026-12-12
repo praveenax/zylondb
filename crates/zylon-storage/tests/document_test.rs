@@ -368,3 +368,29 @@ fn supports_multi_collection_acid_transactions() {
     assert_eq!(hero.version(), Some(2));
     assert!(db.collection("inventories").unwrap().contains("item-1"));
 }
+
+#[test]
+fn supports_concurrent_read_collections_across_threads() {
+    let dir = TempDir::new("concurrent-reads");
+    let mut db = Database::open(dir.path()).unwrap();
+    {
+        let mut items = db.collection("items").unwrap();
+        for i in 0..20 {
+            items
+                .insert(Document::new().set("_id", format!("item-{i}")).set("power", i))
+                .unwrap();
+        }
+    }
+
+    std::thread::scope(|s| {
+        for t in 0..4 {
+            let db_ref = &db;
+            s.spawn(move || {
+                let reader = db_ref.read_collection("items").unwrap();
+                assert_eq!(reader.count(), 20);
+                let doc = reader.get(&format!("item-{}", t * 3)).unwrap().unwrap();
+                assert_eq!(doc.get("power").and_then(Value::as_i64), Some((t * 3) as i64));
+            });
+        }
+    });
+}

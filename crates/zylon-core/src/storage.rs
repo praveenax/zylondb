@@ -853,12 +853,32 @@ pub(crate) fn read_record_value(
     read_record_value_with_buf(file, offset, expected_key, &mut buf)
 }
 
+pub(crate) fn read_record_bytes(
+    file: &mut File,
+    offset: u64,
+    expected_key: &[u8],
+) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    read_record_bytes_with_buf(file, offset, expected_key, &mut buf)
+}
+
 pub(crate) fn read_record_value_with_buf(
     file: &mut File,
     offset: u64,
     expected_key: &[u8],
     buf: &mut Vec<u8>,
 ) -> io::Result<String> {
+    let raw = read_record_bytes_with_buf(file, offset, expected_key, buf)?;
+    let bytes = crate::compression::decompress_if_needed(raw)?;
+    String::from_utf8(bytes).map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
+}
+
+pub(crate) fn read_record_bytes_with_buf(
+    file: &mut File,
+    offset: u64,
+    expected_key: &[u8],
+    buf: &mut Vec<u8>,
+) -> io::Result<Vec<u8>> {
     let mut header = [0u8; RECORD_HEADER_SIZE as usize];
     read_exact_at(file, offset, &mut header)?;
 
@@ -913,8 +933,7 @@ pub(crate) fn read_record_value_with_buf(
         ));
     }
 
-    String::from_utf8(payload[meta_len + key_len..].to_vec())
-        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
+    Ok(payload[meta_len + key_len..].to_vec())
 }
 
 fn read_exact_at(file: &mut File, mut offset: u64, mut dst: &mut [u8]) -> io::Result<()> {

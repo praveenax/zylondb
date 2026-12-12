@@ -1,12 +1,14 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    fmt,
+    fmt, fs,
+    io::{self, ErrorKind},
     ops::Bound,
+    path::Path,
 };
 
-use zylon_storage::Document;
+use zylon_storage::{Document, Value};
 
-use crate::key::IndexKey;
+use crate::key::{IndexKey, OrderedFloat};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexKind {
@@ -457,5 +459,200 @@ impl IndexManager {
 
     pub fn lte(&self, index_name: &str, key: &IndexKey) -> Result<Vec<String>, IndexError> {
         self.range(index_name, Bound::Unbounded, Bound::Included(key))
+    }
+
+    /// Serialize all index definitions and entries to a `Value` for checkpointing.
+    pub fn to_value(&self) -> Value {
+        let mut indexes_arr = Vec::with_capacity(self.indexes.len());
+        for index in self.indexes.values() {
+            let mut obj = BTreeMap::new();
+            obj.insert("name".to_string(), Value::String(index.definition.name.clone()));
+            obj.insert(
+                "fields".to_string(),
+                Value::Array(
+                    index
+                        .definition
+                        .fields
+                        .iter()
+                        .cloned()
+                        .map(Value::String)
+                        .collect(),
+                ),
+            );
+            obj.insert(
+                "kind".to_string(),
+                Value::String(match index.definition.kind {
+                    IndexKind::BTree => "btree".to_string(),
+                    IndexKind::Hash => "hash".to_string(),
+                }),
+            );
+            obj.insert("unique".to_string(), Value::Bool(index.definition.unique));
+
+            let mut entries_arr = Vec::new();
+            let push_entry = |k: &IndexKey, ids: &BTreeSet<String>, out: &mut Vec<Value>| {
+                let mut pair = BTreeMap::new();
+                pair.insert("key".to_string(), index_key_to_value(k));
+                pair.insert(
+                    "ids".to_string(),
+                    Value::Array(ids.iter().cloned().map(Value::String).collect()),
+                );
+                out.push(Value::Object(pair));
+            };
+            match &index.store {
+                IndexStore::BTree(map) => {
+                    for (k, ids) in map {
+                        push_entry(k, ids, &mut entries_arr);
+                    }
+                }
+                IndexStore::Hash(map) => {
+                    for (k, ids) in map {
+                        push_entry(k, ids, &mut entries_arr);
+                    }
+                }
+            }
+            obj.insert("entries".to_string(), Value::Array(entries_arr));
+            indexes_arr.push(Value::Object(obj));
+        }
+        Value::Array(indexes_arr)
+    }
+
+    /// Reconstruct an `IndexManager` from a serialized `Value`.
+    pub fn from_value(value: &Value) -> io::Result<Self> {
+        let arr = value
+            .as_array()
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "Expected array of indexes"))?;
+        let mut mgr = Self::new();
+        for item in arr {
+            let obj = item
+                .as_object()
+                .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "Expected index object"))?;
+            let name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "Missing index name"))?;
+            let fields = obj
+                .get("fields")
+                .and_then(Value::as_array)
+                .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "Missing index fields"))?
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "Field must be string"))
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            let kind = match obj.get("kind").and_then(Value::as_str) {
+                Some("btree") => IndexKind::BTree,
+                Some("hash") => IndexKind::Hash,
+                _ => {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "Invalid or missing index kind",
+                    ));
+                }
+            };
+            let unique = obj.get("unique").and_then(Value::as_bool).unwrap_or(false);
+            let def = match kind {
+                IndexKind::BTree => IndexDefinition::btree(name, fields),
+                IndexKind::Hash => IndexDefinition::hash(name, fields),
+            }
+            .unique(unique);
+
+            let mut index = SecondaryIndex::new(def)
+                .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
+
+            if let Some(entries) = obj.get("entries").and_then(Value::as_array) {
+                for entry in entries {
+                    let entry_obj = entry.as_object().ok_or_else(|| {
+                        io::Error::new(ErrorKind::InvalidData, "Expected index entry object")
+                    })?;
+                    let key_val = entry_obj.get("key").ok_or_else(|| {
+                        io::Error::new(ErrorKind::InvalidData, "Missing index entry key")
+                    })?;
+                    let key = value_to_index_key(key_val)?;
+                    let ids = entry_obj
+                        .get("ids")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| {
+                            io::Error::new(ErrorKind::InvalidData, "Missing index entry ids")
+                        })?;
+                    for id_val in ids {
+                        let doc_id = id_val.as_str().ok_or_else(|| {
+                            io::Error::new(ErrorKind::InvalidData, "Index doc id must be string")
+                        })?;
+                        if index.store.insert(key.clone(), doc_id.to_string()) {
+                            match key {
+                                IndexKey::Int(_) => index.int_keys += 1,
+                                IndexKey::Float(_) => index.float_keys += 1,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            mgr.indexes.insert(name.to_string(), index);
+        }
+        Ok(mgr)
+    }
+
+    /// Persist all indexes in this manager atomically to `path`.
+    pub fn save_to_file(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let tmp_path = path.with_extension("json.tmp");
+        fs::write(&tmp_path, self.to_value().to_json())?;
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    }
+
+    /// Load an `IndexManager` from `path` if it exists, or return an empty manager if not found.
+    pub fn load_from_file(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref();
+        match fs::read_to_string(path) {
+            Ok(raw) => {
+                let val = Value::from_json(&raw)
+                    .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
+                Self::from_value(&val)
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(Self::new()),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn index_key_to_value(key: &IndexKey) -> Value {
+    match key {
+        IndexKey::Null => Value::Null,
+        IndexKey::Bool(b) => Value::Bool(*b),
+        IndexKey::Int(i) => Value::Int(*i),
+        IndexKey::Float(f) => Value::Float(f.get()),
+        IndexKey::String(s) => Value::String(s.clone()),
+        IndexKey::Compound(parts) => Value::Array(parts.iter().map(index_key_to_value).collect()),
+    }
+}
+
+fn value_to_index_key(val: &Value) -> io::Result<IndexKey> {
+    match val {
+        Value::Null => Ok(IndexKey::Null),
+        Value::Bool(b) => Ok(IndexKey::Bool(*b)),
+        Value::Int(i) => Ok(IndexKey::Int(*i)),
+        Value::Float(f) => OrderedFloat::new(*f)
+            .map(IndexKey::Float)
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "Non-finite float in index")),
+        Value::String(s) => Ok(IndexKey::String(s.clone())),
+        Value::Array(parts) => Ok(IndexKey::Compound(
+            parts
+                .iter()
+                .map(value_to_index_key)
+                .collect::<io::Result<Vec<_>>>()?,
+        )),
+        Value::Object(_) => Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "Unexpected object in persisted index key",
+        )),
     }
 }
