@@ -7,7 +7,7 @@ use std::{
 };
 
 use zylon_core::{SegmentedConfig, SyncPolicy};
-use zylon_index::{IndexDefinition, IndexError, IndexManager};
+use zylon_index::{DistanceMetric, IndexDefinition, IndexError, IndexManager, extract_vector};
 use zylon_query::{Filter, Query, SortOrder, where_field};
 use zylon_storage::{Database, Document, Patch, Value};
 
@@ -560,9 +560,56 @@ impl NativeEngine {
             fields.push(s.to_string());
         }
 
-        let def = match kind_str {
-            "btree" => IndexDefinition::btree(name, fields),
-            "hash" => IndexDefinition::hash(name, fields),
+        let db = self.db.as_mut().ok_or_else(|| BridgeError::new("CLOSED", "Database is closed"))?;
+        let col = db.collection(col_name).map_err(|e| BridgeError::from_io(&e))?;
+        let existing = col.all().map_err(|e| BridgeError::from_io(&e))?;
+        let idx_mgr = self.indexes.entry(col_name.to_string()).or_default();
+
+        match kind_str {
+            "btree" | "hash" => {
+                let def = match kind_str {
+                    "btree" => IndexDefinition::btree(name, fields),
+                    _ => IndexDefinition::hash(name, fields),
+                }
+                .unique(unique);
+                idx_mgr
+                    .create_index(def, &existing)
+                    .map_err(|e| BridgeError::from_index(&e))?;
+            }
+            "vector" => {
+                if fields.len() != 1 {
+                    return Err(BridgeError::new(
+                        "INVALID_INPUT",
+                        "Vector index requires exactly 1 field",
+                    ));
+                }
+                let dimensions = opt_i64(payload, "dimensions")?
+                    .filter(|&d| d > 0)
+                    .ok_or_else(|| {
+                        BridgeError::new("INVALID_INPUT", "Vector index requires positive 'dimensions'")
+                    })? as usize;
+                let metric_str = opt_str(payload, "metric").unwrap_or("cosine");
+                let metric = DistanceMetric::from_str(metric_str).ok_or_else(|| {
+                    BridgeError::new(
+                        "INVALID_INPUT",
+                        format!("Unknown vector distance metric '{metric_str}'"),
+                    )
+                })?;
+                idx_mgr
+                    .create_vector_index(name, &fields[0], dimensions, metric, &existing)
+                    .map_err(|e| BridgeError::from_index(&e))?;
+            }
+            "fulltext" => {
+                if fields.len() != 1 {
+                    return Err(BridgeError::new(
+                        "INVALID_INPUT",
+                        "Full-text index requires exactly 1 field",
+                    ));
+                }
+                idx_mgr
+                    .create_fulltext_index(name, &fields[0], &existing)
+                    .map_err(|e| BridgeError::from_index(&e))?;
+            }
             _ => {
                 return Err(BridgeError::new(
                     "INVALID_INPUT",
@@ -570,16 +617,6 @@ impl NativeEngine {
                 ))
             }
         }
-        .unique(unique);
-
-        let db = self.db.as_mut().ok_or_else(|| BridgeError::new("CLOSED", "Database is closed"))?;
-        let col = db.collection(col_name).map_err(|e| BridgeError::from_io(&e))?;
-        let existing = col.all().map_err(|e| BridgeError::from_io(&e))?;
-
-        let idx_mgr = self.indexes.entry(col_name.to_string()).or_default();
-        idx_mgr
-            .create_index(def, &existing)
-            .map_err(|e| BridgeError::from_index(&e))?;
         save_all_indexes(&self.dir, &self.indexes).map_err(|e| BridgeError::from_io(&e))?;
         Ok("true".to_string())
     }
@@ -791,6 +828,27 @@ fn parse_query(spec: &Value) -> Result<Query, BridgeError> {
             fields.push(s.to_string());
         }
         query = query.select(fields);
+    }
+
+    if let Some(sim) = map.get("similarTo") {
+        let field = req_str(sim, "field")?;
+        let vec_val = sim
+            .as_object()
+            .and_then(|m| m.get("vector"))
+            .ok_or_else(|| BridgeError::new("INVALID_INPUT", "Missing 'vector' in similarTo"))?;
+        let vector = extract_vector(vec_val)
+            .ok_or_else(|| BridgeError::new("INVALID_INPUT", "'vector' must be a finite number array"))?;
+        let metric_str = opt_str(sim, "metric").unwrap_or("cosine");
+        let metric = DistanceMetric::from_str(metric_str).ok_or_else(|| {
+            BridgeError::new("INVALID_INPUT", format!("Unknown metric '{metric_str}'"))
+        })?;
+        query = query.similar_to(field, vector, metric);
+    }
+
+    if let Some(ts) = map.get("textSearch") {
+        let field = req_str(ts, "field")?;
+        let text = req_str(ts, "query")?;
+        query = query.search_text(field, text);
     }
 
     Ok(query)

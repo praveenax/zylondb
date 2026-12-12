@@ -8,7 +8,10 @@ use std::{
 
 use zylon_storage::{Document, Value};
 
-use crate::key::{IndexKey, OrderedFloat};
+use crate::{
+    key::{IndexKey, OrderedFloat},
+    semantic::{DistanceMetric, FullTextIndex, VectorIndex},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexKind {
@@ -277,10 +280,12 @@ impl SecondaryIndex {
     }
 }
 
-/// Coordinates multiple secondary indexes (B-Tree, Hash, compound, unique) for a collection.
+/// Coordinates multiple secondary indexes (B-Tree, Hash, Vector, FullText) for a collection.
 #[derive(Default)]
 pub struct IndexManager {
     indexes: BTreeMap<String, SecondaryIndex>,
+    vector_indexes: BTreeMap<String, VectorIndex>,
+    fulltext_indexes: BTreeMap<String, FullTextIndex>,
 }
 
 impl IndexManager {
@@ -306,10 +311,102 @@ impl IndexManager {
     }
 
     pub fn drop_index(&mut self, name: &str) -> Result<(), IndexError> {
-        self.indexes
-            .remove(name)
-            .map(|_| ())
-            .ok_or_else(|| IndexError::IndexNotFound(name.to_string()))
+        if self.indexes.remove(name).is_some()
+            || self.vector_indexes.remove(name).is_some()
+            || self.fulltext_indexes.remove(name).is_some()
+        {
+            Ok(())
+        } else {
+            Err(IndexError::IndexNotFound(name.to_string()))
+        }
+    }
+
+    pub fn create_vector_index(
+        &mut self,
+        name: impl Into<String>,
+        field: impl Into<String>,
+        dimensions: usize,
+        metric: DistanceMetric,
+        existing_docs: &[Document],
+    ) -> Result<(), IndexError> {
+        let name = name.into();
+        if name.is_empty() || dimensions == 0 {
+            return Err(IndexError::InvalidDefinition(
+                "Vector index requires non-empty name and dimensions > 0".to_string(),
+            ));
+        }
+        if self.indexes.contains_key(&name)
+            || self.vector_indexes.contains_key(&name)
+            || self.fulltext_indexes.contains_key(&name)
+        {
+            return Err(IndexError::IndexAlreadyExists(name));
+        }
+        let mut idx = VectorIndex::new(name.clone(), field, dimensions, metric);
+        for doc in existing_docs {
+            idx.upsert_doc(doc);
+        }
+        self.vector_indexes.insert(name, idx);
+        Ok(())
+    }
+
+    pub fn create_fulltext_index(
+        &mut self,
+        name: impl Into<String>,
+        field: impl Into<String>,
+        existing_docs: &[Document],
+    ) -> Result<(), IndexError> {
+        let name = name.into();
+        if name.is_empty() {
+            return Err(IndexError::InvalidDefinition(
+                "Full-text index name cannot be empty".to_string(),
+            ));
+        }
+        if self.indexes.contains_key(&name)
+            || self.vector_indexes.contains_key(&name)
+            || self.fulltext_indexes.contains_key(&name)
+        {
+            return Err(IndexError::IndexAlreadyExists(name));
+        }
+        let mut idx = FullTextIndex::new(name.clone(), field);
+        for doc in existing_docs {
+            idx.upsert_doc(doc);
+        }
+        self.fulltext_indexes.insert(name, idx);
+        Ok(())
+    }
+
+    pub fn find_vector_index_for_field(&self, field: &str) -> Option<&VectorIndex> {
+        self.vector_indexes.values().find(|idx| idx.field == field)
+    }
+
+    pub fn find_fulltext_index_for_field(&self, field: &str) -> Option<&FullTextIndex> {
+        self.fulltext_indexes.values().find(|idx| idx.field == field)
+    }
+
+    pub fn search_vector(
+        &self,
+        index_name: &str,
+        query: &[f32],
+        top_k: usize,
+    ) -> Result<Vec<(String, f64)>, IndexError> {
+        let idx = self
+            .vector_indexes
+            .get(index_name)
+            .ok_or_else(|| IndexError::IndexNotFound(index_name.to_string()))?;
+        Ok(idx.search(query, top_k))
+    }
+
+    pub fn search_text(
+        &self,
+        index_name: &str,
+        query: &str,
+        top_k: usize,
+    ) -> Result<Vec<(String, f64)>, IndexError> {
+        let idx = self
+            .fulltext_indexes
+            .get(index_name)
+            .ok_or_else(|| IndexError::IndexNotFound(index_name.to_string()))?;
+        Ok(idx.search(query, top_k))
     }
 
     pub fn list_indexes(&self) -> Vec<&IndexDefinition> {
@@ -371,6 +468,12 @@ impl IndexManager {
                 index.insert_key(key, doc_id.to_string());
             }
         }
+        for idx in self.vector_indexes.values_mut() {
+            idx.upsert_doc(doc);
+        }
+        for idx in self.fulltext_indexes.values_mut() {
+            idx.upsert_doc(doc);
+        }
         Ok(())
     }
 
@@ -394,12 +497,26 @@ impl IndexManager {
                 index.insert_key(new_key, doc_id.to_string());
             }
         }
+        for idx in self.vector_indexes.values_mut() {
+            idx.upsert_doc(new_doc);
+        }
+        for idx in self.fulltext_indexes.values_mut() {
+            idx.upsert_doc(new_doc);
+        }
         Ok(())
     }
 
     pub fn on_delete(&mut self, doc: &Document) {
         for index in self.indexes.values_mut() {
             index.remove(doc);
+        }
+        if let Some(id) = doc.id() {
+            for idx in self.vector_indexes.values_mut() {
+                idx.remove_doc(id);
+            }
+            for idx in self.fulltext_indexes.values_mut() {
+                idx.remove_doc(id);
+            }
         }
     }
 
@@ -513,6 +630,12 @@ impl IndexManager {
             obj.insert("entries".to_string(), Value::Array(entries_arr));
             indexes_arr.push(Value::Object(obj));
         }
+        for idx in self.vector_indexes.values() {
+            indexes_arr.push(idx.to_value());
+        }
+        for idx in self.fulltext_indexes.values() {
+            indexes_arr.push(idx.to_value());
+        }
         Value::Array(indexes_arr)
     }
 
@@ -526,6 +649,17 @@ impl IndexManager {
             let obj = item
                 .as_object()
                 .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "Expected index object"))?;
+            let kind_str = obj.get("kind").and_then(Value::as_str);
+            if kind_str == Some("vector") {
+                let v_idx = VectorIndex::from_value(item)?;
+                mgr.vector_indexes.insert(v_idx.name.clone(), v_idx);
+                continue;
+            }
+            if kind_str == Some("fulltext") {
+                let ft_idx = FullTextIndex::from_value(item)?;
+                mgr.fulltext_indexes.insert(ft_idx.name.clone(), ft_idx);
+                continue;
+            }
             let name = obj
                 .get("name")
                 .and_then(Value::as_str)

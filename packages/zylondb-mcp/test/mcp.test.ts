@@ -530,7 +530,7 @@ test("Agent tools (zylon_patch, zylon_commit_tx, zylon_create_index), resources,
     const toolNames = ((roTools.result as { tools: Array<{ name: string }> }).tools).map(
       (t) => t.name
     );
-    assert.deepEqual(toolNames.sort(), ["zylon_get", "zylon_query", "zylon_stats"]);
+    assert.deepEqual(toolNames.sort(), ["zylon_get", "zylon_query", "zylon_recall", "zylon_stats"]);
 
     const roWrite = await callRo(11, "tools/call", {
       name: "zylon_insert",
@@ -548,6 +548,52 @@ test("Agent tools (zylon_patch, zylon_commit_tx, zylon_create_index), resources,
     const resRead = await callRo(13, "resources/read", { uri: "zylon://collections/memory" });
     const contents = (resRead.result as { contents: Array<{ text: string }> }).contents;
     assert.equal(JSON.parse(contents[0].text).count, 1);
+
+    // Hybrid vector + full-text recall via zylon_recall.
+    await callRw(14, "tools/call", {
+      name: "zylon_create_index",
+      arguments: {
+        collection: "notes",
+        name: "idx_vec",
+        fields: ["emb"],
+        kind: "vector",
+        dimensions: 2,
+        metric: "cosine",
+      },
+    });
+    await callRw(15, "tools/call", {
+      name: "zylon_create_index",
+      arguments: { collection: "notes", name: "idx_txt", fields: ["body"], kind: "fulltext" },
+    });
+    await callRw(16, "tools/call", {
+      name: "zylon_insert",
+      arguments: {
+        collection: "notes",
+        document: { _id: "n1", tag: "keep", body: "obsidian dragon lore", emb: [1, 0] },
+      },
+    });
+    await callRw(17, "tools/call", {
+      name: "zylon_insert",
+      arguments: {
+        collection: "notes",
+        document: { _id: "n2", tag: "skip", body: "obsidian dragon lore", emb: [1, 0] },
+      },
+    });
+
+    const recallRes = await callRo(18, "tools/call", {
+      name: "zylon_recall",
+      arguments: {
+        collection: "notes",
+        where: { tag: "keep" },
+        similarTo: { field: "emb", vector: [1, 0], metric: "cosine" },
+        textSearch: { field: "body", query: "dragon" },
+        limit: 5,
+      },
+    });
+    const recalled = parseToolJson<Array<{ _id: string; _score: number }>>(recallRes);
+    assert.equal(recalled.length, 1);
+    assert.equal(recalled[0]._id, "n1");
+    assert.ok(recalled[0]._score > 1);
   } finally {
     await http.close();
     await service.close();

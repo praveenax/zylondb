@@ -179,23 +179,59 @@ export const TOOLS = [
   },
   {
     name: "zylon_create_index",
-    description: "Create a secondary B-Tree or Hash index on a collection.",
+    description: "Create a secondary B-Tree, Hash, Vector, or Full-Text index on a collection.",
     inputSchema: {
       type: "object",
       properties: {
         collection: { type: "string" },
         name: { type: "string" },
         fields: { type: "array", items: { type: "string" } },
-        kind: { type: "string", enum: ["btree", "hash"] },
+        kind: { type: "string", enum: ["btree", "hash", "vector", "fulltext"] },
         unique: { type: "boolean" },
+        dimensions: { type: "number" },
+        metric: { type: "string", enum: ["cosine", "dot", "l2"] },
       },
       required: ["collection", "name", "fields"],
       additionalProperties: false,
     },
   },
+  {
+    name: "zylon_recall",
+    description:
+      "Hybrid semantic + keyword + metadata retrieval combining optional exact where filters, vector similarity (similarTo), and BM25 full-text search (textSearch).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        collection: { type: "string" },
+        where: { type: "object" },
+        similarTo: {
+          type: "object",
+          properties: {
+            field: { type: "string" },
+            vector: { type: "array", items: { type: "number" } },
+            metric: { type: "string", enum: ["cosine", "dot", "l2"] },
+          },
+          required: ["field", "vector"],
+          additionalProperties: false,
+        },
+        textSearch: {
+          type: "object",
+          properties: {
+            field: { type: "string" },
+            query: { type: "string" },
+          },
+          required: ["field", "query"],
+          additionalProperties: false,
+        },
+        limit: { type: "number" },
+      },
+      required: ["collection"],
+      additionalProperties: false,
+    },
+  },
 ] as const;
 
-const READ_ONLY_TOOLS = new Set(["zylon_stats", "zylon_get", "zylon_query"]);
+const READ_ONLY_TOOLS = new Set(["zylon_stats", "zylon_get", "zylon_query", "zylon_recall"]);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -642,8 +678,15 @@ export class ZylonMcpService {
           throw new McpServiceError("INVALID_INPUT", "'fields' must be a non-empty array", -32602);
         }
         const fields = args.fields.map((f) => requireNonEmptyString(f, "field"));
-        const kind = args.kind === "hash" ? "hash" : "btree";
+        const kindRaw = typeof args.kind === "string" ? args.kind : "btree";
+        const kind =
+          kindRaw === "hash" || kindRaw === "vector" || kindRaw === "fulltext"
+            ? kindRaw
+            : "btree";
         const unique = args.unique === true;
+        const dimensions = typeof args.dimensions === "number" ? args.dimensions : undefined;
+        const metric =
+          args.metric === "dot" || args.metric === "l2" ? args.metric : "cosine";
 
         return this.enqueueOp("write", async () => {
           await this.db.collection(colName).createIndex({
@@ -651,9 +694,46 @@ export class ZylonMcpService {
             fields,
             kind,
             unique,
+            ...(dimensions !== undefined ? { dimensions } : {}),
+            ...(kind === "vector" ? { metric } : {}),
           });
           this.emitMutation([colName]);
-          return { created: true, collection: colName, name: indexName };
+          return { created: true, collection: colName, name: indexName, kind };
+        });
+      }
+
+      case "zylon_recall": {
+        const colName = requireNonEmptyString(args.collection, "collection");
+        const where = isPlainObject(args.where) ? args.where : {};
+        const limit = typeof args.limit === "number" ? args.limit : 10;
+
+        return this.enqueueOp("read", async () => {
+          let q = this.db.collection(colName).query();
+          for (const [field, val] of Object.entries(where)) {
+            q = q.where(field).eq(val);
+          }
+          if (isPlainObject(args.similarTo)) {
+            const field = requireNonEmptyString(args.similarTo.field, "similarTo.field");
+            if (!Array.isArray(args.similarTo.vector)) {
+              throw new McpServiceError(
+                "INVALID_INPUT",
+                "'similarTo.vector' must be a number array",
+                -32602
+              );
+            }
+            const vector = args.similarTo.vector.map((n) => Number(n));
+            const metric =
+              args.similarTo.metric === "dot" || args.similarTo.metric === "l2"
+                ? args.similarTo.metric
+                : "cosine";
+            q = q.similarTo(field, vector, metric);
+          }
+          if (isPlainObject(args.textSearch)) {
+            const field = requireNonEmptyString(args.textSearch.field, "textSearch.field");
+            const query = requireNonEmptyString(args.textSearch.query, "textSearch.query");
+            q = q.searchText(field, query);
+          }
+          return q.limit(limit).get();
         });
       }
 

@@ -1,6 +1,13 @@
-use std::{cmp::Ordering, io, ops::Bound};
+use std::{
+    cmp::Ordering,
+    collections::HashSet,
+    io,
+    ops::Bound,
+};
 
-use zylon_index::{IndexKey, IndexKind, IndexManager};
+use zylon_index::{
+    DistanceMetric, IndexKey, IndexKind, IndexManager, bm25_score_inline, extract_vector, tokenize,
+};
 use zylon_storage::{Document, DocumentSource, Value};
 
 use crate::ast::{CompareOp, Filter, SortOrder, SortSpec};
@@ -12,8 +19,21 @@ pub struct QueryPage {
     pub has_more: bool,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct VectorSearchSpec {
+    pub field: String,
+    pub vector: Vec<f32>,
+    pub metric: DistanceMetric,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextSearchSpec {
+    pub field: String,
+    pub query: String,
+}
+
 /// Fluent query builder and executor supporting filtering, sorting, pagination,
-/// projections, aggregations, and optional secondary-index acceleration.
+/// projections, aggregations, vector similarity, full-text search, and index acceleration.
 #[derive(Debug, Clone, Default)]
 pub struct Query {
     filter: Option<Filter>,
@@ -22,6 +42,8 @@ pub struct Query {
     limit: Option<usize>,
     after_cursor: Option<String>,
     projection: Option<Vec<String>>,
+    vector_search: Option<VectorSearchSpec>,
+    text_search: Option<TextSearchSpec>,
 }
 
 impl Query {
@@ -82,6 +104,30 @@ impl Query {
         self
     }
 
+    /// Rank results by vector similarity on `field` (higher = closer).
+    pub fn similar_to(
+        mut self,
+        field: impl Into<String>,
+        vector: Vec<f32>,
+        metric: DistanceMetric,
+    ) -> Self {
+        self.vector_search = Some(VectorSearchSpec {
+            field: field.into(),
+            vector,
+            metric,
+        });
+        self
+    }
+
+    /// Rank results by full-text BM25 relevance on `field`.
+    pub fn search_text(mut self, field: impl Into<String>, query: impl Into<String>) -> Self {
+        self.text_search = Some(TextSearchSpec {
+            field: field.into(),
+            query: query.into(),
+        });
+        self
+    }
+
     /// Execute the query against an in-memory slice of documents.
     pub fn execute(&self, docs: &[Document]) -> Vec<Document> {
         self.execute_page(docs).items
@@ -94,6 +140,46 @@ impl Query {
             .filter(|doc| self.matches(doc))
             .cloned()
             .collect();
+
+        if self.vector_search.is_some() || self.text_search.is_some() {
+            let query_tokens = self
+                .text_search
+                .as_ref()
+                .map(|t| tokenize(&t.query))
+                .unwrap_or_default();
+            let mut scored: Vec<(f64, Document)> = matched
+                .into_iter()
+                .filter_map(|mut doc| {
+                    let mut total = 0.0f64;
+                    if let Some(vs) = &self.vector_search {
+                        let val = resolve_field(&doc, &vs.field)?;
+                        let vec = extract_vector(val)?;
+                        if vec.len() != vs.vector.len() {
+                            return None;
+                        }
+                        total += vs.metric.similarity(&vs.vector, &vec);
+                    }
+                    if let Some(ts) = &self.text_search {
+                        let text = resolve_field(&doc, &ts.field).and_then(Value::as_str)?;
+                        let bm25 = bm25_score_inline(text, &query_tokens);
+                        if self.vector_search.is_none() && bm25 <= 0.0 {
+                            return None;
+                        }
+                        total += bm25;
+                    }
+                    doc.insert_field("_score", total);
+                    Some((total, doc))
+                })
+                .collect();
+
+            if self.sorts.is_empty() {
+                scored.sort_by(|a, b| {
+                    b.0.total_cmp(&a.0)
+                        .then_with(|| a.1.id().unwrap_or("").cmp(b.1.id().unwrap_or("")))
+                });
+            }
+            matched = scored.into_iter().map(|(_, d)| d).collect();
+        }
 
         if !self.sorts.is_empty() {
             matched.sort_by(|a, b| compare_docs(a, b, &self.sorts));
@@ -146,7 +232,15 @@ impl Query {
         indexes: Option<&IndexManager>,
     ) -> io::Result<Vec<Document>> {
         if let Some(indexes) = indexes {
-            if let Some(docs) = self.execute_ordered_top_k(collection, indexes)? {
+            if self.vector_search.is_none() && self.text_search.is_none() {
+                if let Some(docs) = self.execute_ordered_top_k(collection, indexes)? {
+                    return Ok(docs);
+                }
+            }
+        }
+
+        if let Some(indexes) = indexes {
+            if let Some(docs) = self.try_hybrid_indexed(collection, indexes)? {
                 return Ok(docs);
             }
         }
@@ -167,6 +261,57 @@ impl Query {
             _ => collection.all_docs()?,
         };
         Ok(self.execute(&candidates))
+    }
+
+    fn try_hybrid_indexed<C: DocumentSource>(
+        &self,
+        collection: &C,
+        indexes: &IndexManager,
+    ) -> io::Result<Option<Vec<Document>>> {
+        if self.filter.is_some() || !self.sorts.is_empty() || self.after_cursor.is_some() {
+            return Ok(None);
+        }
+        let Some(limit) = self.limit else {
+            return Ok(None);
+        };
+        let fetch_k = limit.saturating_add(self.offset).saturating_mul(4).max(32);
+
+        let mut candidate_ids: HashSet<String> = HashSet::new();
+        let mut used_index = false;
+
+        if let Some(vs) = &self.vector_search {
+            if let Some(v_idx) = indexes.find_vector_index_for_field(&vs.field) {
+                if v_idx.dimensions == vs.vector.len() && v_idx.metric == vs.metric {
+                    for (id, _) in v_idx.search(&vs.vector, fetch_k) {
+                        candidate_ids.insert(id);
+                    }
+                    used_index = true;
+                }
+            }
+        }
+
+        if let Some(ts) = &self.text_search {
+            if let Some(ft_idx) = indexes.find_fulltext_index_for_field(&ts.field) {
+                for (id, _) in ft_idx.search(&ts.query, fetch_k) {
+                    candidate_ids.insert(id);
+                }
+                used_index = true;
+            }
+        }
+
+        if !used_index {
+            return Ok(None);
+        }
+        if candidate_ids.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let id_refs: Vec<&str> = candidate_ids.iter().map(String::as_str).collect();
+        let docs: Vec<Document> = collection
+            .get_many_docs(&id_refs)?
+            .into_iter()
+            .flatten()
+            .collect();
+        Ok(Some(self.execute(&docs)))
     }
 
     fn execute_ordered_top_k<C: DocumentSource>(

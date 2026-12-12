@@ -4,7 +4,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use zylon_index::{IndexDefinition, IndexManager};
+use zylon_index::{DistanceMetric, IndexDefinition, IndexManager};
 use zylon_query::{Filter, Query, SortOrder, where_field};
 use zylon_storage::{Database, Document, Value};
 
@@ -179,5 +179,64 @@ fn executes_queries_against_collection_with_index_acceleration() {
             .unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].id(), Some("u1"));
+    }
+}
+
+#[test]
+fn executes_hybrid_vector_and_fulltext_queries_with_filters() {
+    let dir = TempDir::new("hybrid");
+    let mut db = Database::open(dir.path()).unwrap();
+
+    let docs = vec![
+        Document::new()
+            .set("_id", "n1")
+            .set("kind", "lore")
+            .set("text", "dragon fire in the northern mountains")
+            .set("emb", vec![1.0, 0.0]),
+        Document::new()
+            .set("_id", "n2")
+            .set("kind", "quest")
+            .set("text", "slay the dragon in the northern mountains")
+            .set("emb", vec![0.95, 0.05]),
+        Document::new()
+            .set("_id", "n3")
+            .set("kind", "lore")
+            .set("text", "peaceful village market")
+            .set("emb", vec![0.0, 1.0]),
+    ];
+
+    let mut indexes = IndexManager::new();
+    indexes
+        .create_vector_index("idx_emb", "emb", 2, DistanceMetric::Cosine, &docs)
+        .unwrap();
+    indexes
+        .create_fulltext_index("idx_text", "text", &docs)
+        .unwrap();
+
+    {
+        let mut notes = db.collection("notes").unwrap();
+        for d in docs {
+            notes.insert(d).unwrap();
+        }
+        // Unfiltered indexed vector + text search.
+        let top = Query::new()
+            .similar_to("emb", vec![1.0, 0.0], DistanceMetric::Cosine)
+            .search_text("text", "dragon")
+            .limit(2)
+            .execute_with_collection(&notes, Some(&indexes))
+            .unwrap();
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[0].id(), Some("n1"));
+
+        // Filtered hybrid search: only kind == "lore".
+        let filtered = Query::new()
+            .filter(where_field("kind").eq("lore"))
+            .similar_to("emb", vec![1.0, 0.0], DistanceMetric::Cosine)
+            .limit(2)
+            .execute_with_collection(&notes, Some(&indexes))
+            .unwrap();
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].id(), Some("n1"));
+        assert_eq!(filtered[1].id(), Some("n3"));
     }
 }

@@ -1,6 +1,6 @@
 use std::ops::Bound;
 
-use zylon_index::{IndexDefinition, IndexError, IndexKey, IndexManager};
+use zylon_index::{DistanceMetric, IndexDefinition, IndexError, IndexKey, IndexManager};
 use zylon_storage::Document;
 
 fn user_doc(id: &str, name: &str, email: &str, age: i64, city: &str) -> Document {
@@ -190,4 +190,46 @@ fn saves_and_loads_indexes_from_disk() {
     let dup = user_doc("u3", "Evil", "alice@example.com", 20, "Delhi");
     let err = loaded.validate_inserts(&[dup]).unwrap_err();
     assert!(matches!(err, IndexError::UniqueViolation { .. }));
+}
+
+#[test]
+fn supports_vector_and_fulltext_indexes_with_persistence() {
+    let mut mgr = IndexManager::new();
+    let d1 = Document::new()
+        .set("_id", "m1")
+        .set("text", "Ancient dragon guarding the obsidian citadel")
+        .set("vec", vec![1.0, 0.0, 0.0]);
+    let d2 = Document::new()
+        .set("_id", "m2")
+        .set("text", "Healing potion recipe with silver herbs")
+        .set("vec", vec![0.0, 1.0, 0.0]);
+    let d3 = Document::new()
+        .set("_id", "m3")
+        .set("text", "Dragon scale armor forged in obsidian fire")
+        .set("vec", vec![0.9, 0.1, 0.0]);
+
+    mgr.create_vector_index(
+        "idx_vec",
+        "vec",
+        3,
+        DistanceMetric::Cosine,
+        &[d1.clone(), d2.clone(), d3.clone()],
+    )
+    .unwrap();
+    mgr.create_fulltext_index("idx_ft", "text", &[d1, d2, d3])
+        .unwrap();
+
+    let vec_hits = mgr.search_vector("idx_vec", &[1.0, 0.0, 0.0], 2).unwrap();
+    assert_eq!(vec_hits[0].0, "m1");
+    assert_eq!(vec_hits[1].0, "m3");
+
+    let ft_hits = mgr.search_text("idx_ft", "dragon obsidian", 2).unwrap();
+    assert_eq!(ft_hits.len(), 2);
+
+    let serialized = mgr.to_value();
+    let restored = IndexManager::from_value(&serialized).unwrap();
+    let restored_vec = restored.search_vector("idx_vec", &[0.0, 1.0, 0.0], 1).unwrap();
+    assert_eq!(restored_vec[0].0, "m2");
+    let restored_ft = restored.search_text("idx_ft", "healing herbs", 1).unwrap();
+    assert_eq!(restored_ft[0].0, "m2");
 }

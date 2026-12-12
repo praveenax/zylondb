@@ -23,6 +23,8 @@ export interface SortSpec {
   order: SortOrder;
 }
 
+export type DistanceMetric = "cosine" | "dot" | "l2";
+
 export interface QuerySpec {
   filter?: FilterNode;
   sorts: SortSpec[];
@@ -30,6 +32,8 @@ export interface QuerySpec {
   limit?: number;
   afterCursor?: string;
   select?: string[];
+  similarTo?: { field: string; vector: number[]; metric?: DistanceMetric };
+  textSearch?: { field: string; query: string };
 }
 
 export class FieldFilterBuilder<T extends Record<string, unknown>> {
@@ -154,6 +158,16 @@ export class QueryBuilder<T extends Record<string, unknown>> {
 
   select(fields: string[]): this {
     this.spec.select = fields;
+    return this;
+  }
+
+  similarTo(field: string, vector: number[], metric: DistanceMetric = "cosine"): this {
+    this.spec.similarTo = { field, vector, metric };
+    return this;
+  }
+
+  searchText(field: string, query: string): this {
+    this.spec.textSearch = { field, query };
     return this;
   }
 

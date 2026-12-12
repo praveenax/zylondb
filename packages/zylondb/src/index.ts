@@ -10,8 +10,10 @@ export type DocumentRecord = Record<string, unknown> & { _id?: string };
 export interface IndexOptions {
   name: string;
   fields: string[];
-  kind?: "btree" | "hash";
+  kind?: "btree" | "hash" | "vector" | "fulltext";
   unique?: boolean;
+  dimensions?: number;
+  metric?: "cosine" | "dot" | "l2";
 }
 
 export interface CompactionStats {
@@ -153,6 +155,8 @@ export class Collection<T extends DocumentRecord = DocumentRecord> {
       fields: options.fields,
       kind: options.kind ?? "btree",
       unique: options.unique ?? false,
+      ...(options.dimensions !== undefined ? { dimensions: options.dimensions } : {}),
+      ...(options.metric !== undefined ? { metric: options.metric } : {}),
     });
   }
 
