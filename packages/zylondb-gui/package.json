@@ -10,5 +10,16 @@
     "start": "node ./src/server.ts --open",
     "test": "node --test ./test/gui.test.ts"
   },
-  "license": "MIT"
+  "keywords": ["zylondb", "studio", "gui", "database-admin"],
+  "author": "praveen kumar a x",
+  "license": "MIT",
+  "homepage": "https://github.com/praveenax/zylondb#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/praveenax/zylondb.git",
+    "directory": "packages/zylondb-gui"
+  },
+  "bugs": {
+    "url": "https://github.com/praveenax/zylondb/issues"
+  }
 }

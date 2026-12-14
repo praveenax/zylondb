@@ -1,0 +1,13 @@
+{
+  "name": "zylondb-node-app-example",
+  "version": "1.0.0",
+  "description": "Complete Node.js issue tracker example using ZylonDB",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node ./index.mjs"
+  },
+  "license": "MIT"
+}

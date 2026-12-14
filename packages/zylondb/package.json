@@ -1,32 +1,61 @@
 {
   "name": "zylondb",
   "version": "1.1.0",
-  "description": "A lightweight, high-performance embedded document database for Node.js, powered by Rust.",
+  "description": "An embedded, zero-setup JSON document database powered by Rust — with B-Tree, Hash, Vector, Full-Text, and Graph queries.",
   "type": "module",
-  "main": "./src/index.ts",
+  "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "default": "./src/index.ts"
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
     }
   },
   "files": [
     "dist",
     "native",
-    "src"
+    "src",
+    "README.md"
   ],
   "engines": {
     "node": ">=20.0.0"
   },
+  "keywords": [
+    "database",
+    "embedded",
+    "document-database",
+    "json",
+    "nosql",
+    "rust",
+    "napi",
+    "wal",
+    "vector-search",
+    "full-text-search",
+    "graph-database",
+    "ai-agent",
+    "mcp",
+    "typescript"
+  ],
+  "author": "praveen kumar a x",
+  "license": "MIT",
+  "homepage": "https://github.com/praveenax/zylondb#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/praveenax/zylondb.git",
+    "directory": "packages/zylondb"
+  },
+  "bugs": {
+    "url": "https://github.com/praveenax/zylondb/issues"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json",
     "prepublishOnly": "npm run build",
     "test": "node --test ./test/zylondb.test.ts"
   },
   "devDependencies": {
     "@types/node": "^20.19.43",
     "typescript": "^7.0.2"
-  },
-  "license": "MIT"
+  }
 }

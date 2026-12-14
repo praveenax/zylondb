@@ -1,12 +1,14 @@
 <div align="center">
 
-<img src="docs/assets/zylondb-icon.png" alt="ZylonDB Icon" width="120" height="120" />
+<img src="docs/assets/zylondb-icon.png" alt="ZylonDB Icon" width="110" height="110" />
 
 # ZylonDB
 
 **Fast by nature. Simple by design.**
 
-An embedded, zero-setup JSON document database powered by Rust — with native bindings for **Node.js / TypeScript**, **Python**, **Go**, and **Rust**, plus a built-in **Windows GUI Studio**, **CLI/REPL**, and **MCP Server**.
+An embedded, zero-setup JSON document database powered by Rust — combining **ACID transactions**, **B-Tree/Hash/Vector/Full-Text indexes**, **Graph traversal**, and an **MCP Server for AI agents** in one lightweight engine.
+
+Native bindings for **Node.js / TypeScript**, **Python**, **Go**, and **Rust**, plus **ZylonDB Studio** (GUI) and **CLI/REPL**.
 
 [![CI](https://github.com/praveenax/zylondb/actions/workflows/ci.yml/badge.svg)](https://github.com/praveenax/zylondb/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/zylondb?color=cb3837&logo=npm)](https://www.npmjs.com/package/zylondb)
@@ -14,20 +16,31 @@ An embedded, zero-setup JSON document database powered by Rust — with native b
 [![PyPI](https://img.shields.io/pypi/v/zylondb?color=3775a9&logo=python)](https://pypi.org/project/zylondb/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[Quickstart](#30-second-quickstart) • [Benchmarks](#benchmarks) • [Features](#implemented-features) • [API Reference](docs/API.md) • [Compatibility](docs/COMPATIBILITY.md)
+[Quickstart](#quickstart) • [AI Agents & MCP](#ai-agent-storage--mcp-server) • [ZylonDB Studio](#zylondb-studio) • [Benchmarks](#benchmarks) • [Comparison](docs/COMPARISON.md) • [API Docs](docs/API.md)
 
 </div>
 
 ---
 
-## 30-Second Quickstart
+## Why ZylonDB?
 
-### Node.js / TypeScript
+- **Zero Infrastructure** — Embedded segmented WAL (`ZYLONDB\0` v1) with CRC32 checksums, exclusive file locking, and torn-tail crash recovery. No daemon or Docker container required.
+- **Multi-Model in One Engine** — Schema-less JSON documents, B-Tree/Hash/Compound/Unique indexes, **Vector similarity** (`cosine`, `dot`, `l2`), **Full-Text BM25** (`searchText`), and **Graph traversal** (`traverse`) with cycle detection.
+- **Safe Mutations** — Atomic partial patches (`$set`, `$unset`, `$inc`, `$push`), `_version` optimistic concurrency (CAS), multi-collection `commitTx`, TTL expiration, and optional LZ77 compression + ChaCha20-Poly1305 encryption.
+- **Built for AI Agents** — Ships with **`zylondb-mcp`** (15 MCP tools including GraphRAG `zylon_recall`, `zylon_remember`, `zylon_link`, and `zylon_traverse`), Streamable HTTP + stdio proxy, and per-DB operation queuing.
+- **Multi-Language Core** — One Rust core (`zylon-core`) powering **Node.js 20+ / TypeScript**, **Python 3.9+**, **Go 1.24+**, and **Rust**.
+
+---
+
+## Quickstart
+
+### Node.js / TypeScript (`Node.js >= 20`)
+
 ```bash
 npm install zylondb
 ```
 
-```typescript
+```js
 import { ZylonDB } from "zylondb";
 
 const db = await ZylonDB.open("./data");
@@ -47,11 +60,10 @@ console.log(adults);
 await db.close();
 ```
 
-### Python
-```bash
-pip install zylondb
-```
+<details>
+<summary><strong>Python & Go Quickstarts</strong></summary>
 
+#### Python (`pip install zylondb`)
 ```python
 from zylondb import ZylonDB
 
@@ -62,7 +74,7 @@ with ZylonDB.open("./data") as db:
     print(adults)
 ```
 
-### Go
+#### Go (`github.com/zylondb/zylondb-go`)
 ```go
 package main
 
@@ -82,112 +94,90 @@ func main() {
 }
 ```
 
+</details>
+
+**Full Runnable Examples:**
+- [examples/node-app](examples/node-app/README.md) — Complete Node.js issue tracker (indexes, `$inc`/`$push` patch, `commitTx`, TTL, stats).
+- [examples/ai-agent-memory](examples/ai-agent-memory/README.md) — AI agent episodic/semantic memory, hybrid vector + BM25 search, and multi-hop graph traversal.
+
 ---
 
-## Benchmarks
+## AI Agent Storage & MCP Server
 
-Measured with [benchmarks/compare.ts](benchmarks/compare.ts) against the compiled release native addon (`Node v22.19.0`, `win32-x64`, `AMD Ryzen 5 2400G`, `300` records, B-Tree indexed range query):
+ZylonDB is designed to act as a **persistent, queryable external memory** for AI agents and IDE assistants without requiring a separate vector DB, graph DB, or SQL server:
 
-### Durable Sync (`ZylonDB Always` vs `SQLite WAL + FULL`)
+- **Hybrid Retrieval:** Combine metadata filters (`where`), vector similarity (`similarTo`), and BM25 full-text search (`searchText`) in a single query.
+- **Knowledge Graph & Working Memory:** Store weighted, typed edges and traverse multi-hop relationships (`db.traverse`), alongside TTL-expiring scratchpad documents (`insertWithTtl`).
+- **Multi-Agent Concurrency via `zylondb-mcp`:** Opens the database once, serializes writes through a FIFO `OperationQueue`, and enforces `_version` CAS (`VERSION_CONFLICT`) across concurrent agents—with bearer auth and read-only token support.
 
-| Operation | ZylonDB | SQLite (`node:sqlite`) |
-| :--- | :--- | :--- |
-| **Insert** | **830 ops/s** (1.124 ms p50) | 761 ops/s (1.220 ms p50) |
-| **Point Lookup (`get`)** | **50,591 ops/s** (0.016 ms p50) | 63,876 ops/s (0.007 ms p50) |
-| **Indexed Range (`limit 10`)** | **11,745 ops/s** (0.078 ms p50) | 6,020 ops/s (0.149 ms p50) |
+**15 Built-in MCP Tools:**
+`zylon_stats` • `zylon_get` • `zylon_insert` • `zylon_update` • `zylon_patch` • `zylon_delete` • `zylon_query` • `zylon_commit_tx` • `zylon_create_index` • `zylon_compact` • `zylon_remember` • `zylon_recall` • `zylon_link` • `zylon_traverse` • `zylon_explain`
 
-### Buffered / Batch Sync (`ZylonDB Batch` vs `SQLite WAL + NORMAL`)
+```bash
+# Start Streamable HTTP MCP server (loopback + bearer token)
+node packages/zylondb-mcp/src/server.ts --db ./agent-db --host 127.0.0.1 --port 3100 --token <secret>
 
-| Operation | ZylonDB | SQLite (`node:sqlite`) |
-| :--- | :--- | :--- |
-| **Insert** | **29,914 ops/s** (0.023 ms p50) | 12,299 ops/s (0.048 ms p50) |
-| **Point Lookup (`get`)** | **46,043 ops/s** (0.016 ms p50) | 135,820 ops/s (0.007 ms p50) |
-| **Indexed Range (`limit 10`)** | **11,470 ops/s** (0.087 ms p50) | 22,459 ops/s (0.044 ms p50) |
-
-Reproduce locally (see [benchmarks/README.md](benchmarks/README.md)):
-```powershell
-node --no-warnings benchmarks\compare.ts
+# Or bridge stdio-only MCP clients (Claude Desktop, Cursor, Windsurf) via proxy
+node packages/zylondb-mcp/src/proxy.ts --url http://127.0.0.1:3100/mcp --token <secret>
 ```
 
 ---
 
-## Why ZylonDB?
+## ZylonDB Studio
 
-- **Zero Setup** — Embedded storage with no external database server or Docker container.
-- **Multi-Language** — First-class SDKs for **Node.js / TypeScript**, **Python**, **Go**, and **Rust** backed by a single Rust core.
-- **Fast Indexed Queries** — B-Tree & Hash secondary indexes, compound indexes, top-K early stopping, batch fetches (`get_many`), bounded hot-read cache, and open sealed-segment handles.
-- **Crash-Safe Persistence** — CRC32-checksummed segmented WAL, exclusive file locking, torn-tail recovery, TTL expiration, snapshots, and background compaction.
-- **Built-in Developer Tooling** — Includes **ZylonDB Studio** (Windows GUI), **CLI + Interactive REPL** (`zylondb-cli`), and an **MCP Server** (`zylondb-mcp`) for AI agents.
+Inspect collections, run filtered queries, store/edit documents, monitor storage & reclaimable bytes, and trigger compaction with the built-in **ZylonDB Studio** (`packages/zylondb-gui`):
+
+```bash
+node packages/zylondb-gui/src/server.ts --open
+```
+
+<p align="center">
+  <img src="docs/assets/zylondb-studio-dark.png" alt="ZylonDB Studio Dark Mode" width="49%" />
+  <img src="docs/assets/zylondb-studio-light.png" alt="ZylonDB Studio Light Mode" width="49%" />
+</p>
 
 ---
 
-## Implemented Features
+## Benchmarks
 
-See [docs/FEATURES.md](docs/FEATURES.md) for the complete checklist and [docs/API.md](docs/API.md) for full API documentation.
+Measured with [benchmarks/compare.ts](benchmarks/compare.ts) and [benchmarks/benchmark.ts](benchmarks/benchmark.ts) against the release native addon (`Node v22.19.0`, `win32-x64`, `AMD Ryzen 5 2400G`, `300` records):
 
-- **Storage Engine (`crates/zylon-core`)**:
-  - Versioned (`ZYLONDB\0` v1) append-only log with CRC32 checksums, exclusive file locking, and crash recovery.
-  - Multi-file segmented WAL (`SegmentedStorageEngine`) with automatic segment rotation, open sealed-segment handles, bounded `ReadCache`, `get_many` batching, and lock-free background compaction.
-  - Configurable sync policies (`Always`, `Batch`, `Periodic`, `Never`), atomic `WriteBatch`, key-value TTL / automatic expiration, prefix scans, storage stats, point-in-time `Snapshot`, and backup export.
-- **Disk & Document Engine (`crates/zylon-storage`)**:
-  - Namespaced `Database` & `Collection` abstractions with JSON `Document` / `Value` serialization, 26-char time-ordered ULID generation, `get_raw` / `get_many_raw`, and optional `Schema` / `SchemaValidator` hooks.
-- **Indexing (`crates/zylon-index`)**:
-  - B-Tree secondary indexes (exact + `gt`/`gte`/`lt`/`lte` range queries), Hash indexes, compound multi-field indexes (with dot-notation paths), and unique constraint enforcement.
-- **Query Engine (`crates/zylon-query`)**:
-  - Fluent AST (`And`, `Or`, `Not`, `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `in_list`, `contains`), multi-field sorting, offset/limit & cursor-based pagination, field projections, aggregations (`count`, `sum`, `avg`, `min`, `max`), and batch-fetched top-K index execution.
-- **Language Bindings & Tooling**:
-  - **Node.js / TypeScript**: `crates/zylon-node` + `packages/zylondb`
-  - **Python**: `crates/zylon-ffi` + `packages/zylondb-py`
-  - **Go**: `crates/zylon-ffi` + `packages/zylondb-go`
-  - **CLI & REPL**: `packages/zylondb-cli` (`stats`, `collections`, `insert`, `get`, `query`, `delete`, `compact`, `repl`)
-  - **Windows GUI (`ZylonDB Studio`)**: `packages/zylondb-gui` (add/browse/open recent databases, configure settings, store/update/query documents, inspect stats, and view app connection steps)
-  - **MCP Server**: `packages/zylondb-mcp` (`zylon_stats`, `zylon_get`, `zylon_insert`, `zylon_query`, `zylon_compact`)
+### ZylonDB vs. SQLite (`node:sqlite` WAL)
+
+| Mode | Operation | ZylonDB | SQLite (`node:sqlite`) |
+| :--- | :--- | :--- | :--- |
+| **Durable** (`Always` vs `FULL`) | **Insert** | 649 ops/s (1.227 ms p50) | 770 ops/s (1.176 ms p50) |
+| **Durable** (`Always` vs `FULL`) | **Point Lookup (`get`)** | 49,219 ops/s (0.015 ms p50) | 143,988 ops/s (0.006 ms p50) |
+| **Durable** (`Always` vs `FULL`) | **Indexed Range (`limit 10`)** | 6,789 ops/s (0.137 ms p50) | 27,672 ops/s (0.031 ms p50) |
+| **Buffered** (`Batch` vs `NORMAL`) | **Insert** | **29,346 ops/s** (0.025 ms p50) | 12,362 ops/s (0.050 ms p50) |
+| **Buffered** (`Batch` vs `NORMAL`) | **Point Lookup (`get`)** | 54,784 ops/s (0.012 ms p50) | 104,610 ops/s (0.007 ms p50) |
+| **Buffered** (`Batch` vs `NORMAL`) | **Indexed Range (`limit 10`)** | 7,111 ops/s (0.134 ms p50) | 27,204 ops/s (0.029 ms p50) |
+
+See [benchmarks/README.md](benchmarks/README.md) for methodology, fairness notes, and reproduction steps, and [benchmarks/RESULTS.md](benchmarks/RESULTS.md) for full microbenchmark metrics (`insertMany`, `patch + CAS`, `commitTx`, `hybrid recall`, `graph traverse`).
+
+---
+
+## Choosing ZylonDB (Comparison & Limitations)
+
+- **Transparent Comparison:** Read [docs/COMPARISON.md](docs/COMPARISON.md) for an honest breakdown of **ZylonDB vs. SQLite, LowDB, RocksDB/LevelDB, and LanceDB/Chroma**.
+- **Compatibility, Durability & Concurrency:** Read [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for supported prebuilt platforms (`win32-x64`, `linux-x64`, `darwin-arm64`, `darwin-x64`), `syncPolicy` guarantees (`always`, `batch`, `periodic`, `never`), single-writer `LOCK` behavior, and known limitations.
 
 ---
 
 ## Architecture
 
-- **Rust Crates (`crates/`):**
-  - `zylon-core` — Single-file & segmented WAL storage engines, crash recovery, TTL, snapshots, compaction
-  - `zylon-storage` — `Database`, `Collection`, JSON `Document` model, ULID generator, schema validation
-  - `zylon-index` — B-Tree, Hash, compound, and unique secondary indexes
-  - `zylon-query` — Query AST, fluent builder, sorting, pagination, projections, aggregations
-  - `zylon-node` — Node-API (`cdylib`) native bindings
-  - `zylon-ffi` — C-ABI (`cdylib` + `include/zylon.h`) shared library for Python, Go, C/C++, and .NET
-- **Packages & Examples (`packages/`, `examples/`):**
-  - `packages/zylondb` (Node.js/TypeScript), `packages/zylondb-py` (Python), `packages/zylondb-go` (Go)
-  - `packages/zylondb-cli`, `packages/zylondb-mcp`, `packages/zylondb-gui`
-  - `examples/cli-sample`, `examples/python-sample`, `examples/go-sample`
+| Layer | Crates / Packages | Responsibility |
+| :--- | :--- | :--- |
+| **Storage Engine** | `crates/zylon-core` | Segmented CRC32 WAL (`ZYLONDB\0` v1), file locking, crash recovery, TTL, LZ77, ChaCha20-Poly1305, snapshots, compaction |
+| **Document & Query** | `crates/zylon-storage`, `zylon-index`, `zylon-query` | Collections, ULIDs, `_version` CAS, `patch`, `commitTx`, B-Tree/Hash/Vector/BM25 indexes, graph `traverse`, `explain` |
+| **Native Bindings** | `crates/zylon-node`, `crates/zylon-ffi`, `crates/zylon-server` | Node-API (`cdylib`), C-ABI (`zylon.h`), standalone server crate |
+| **SDKs & Tooling** | `packages/zylondb`, `zylondb-py`, `zylondb-go`, `zylondb-cli`, `zylondb-mcp`, `zylondb-gui` | Language SDKs, CLI/REPL, MCP server + stdio proxy, ZylonDB Studio |
 
 ---
 
-## Running Tests & Tools Locally
+## Contributing & Community
 
-Requires **Rust** (Cargo), **Node.js 22+**, and optionally **Python 3.9+** / **Go 1.24+**.
-
-```powershell
-# 1. Run all Rust workspace tests & build release native libraries
-cargo test --workspace
-cargo build --release -p zylon-node -p zylon-ffi
-
-# 2. Run Node.js SDK, CLI, MCP, and GUI tests
-Copy-Item target\release\zylon_node.dll packages\zylondb\native\zylon_node.win32-x64.node -Force
-node --test packages\zylondb\test\zylondb.test.ts packages\zylondb-cli\test\cli.test.ts packages\zylondb-mcp\test\mcp.test.ts packages\zylondb-gui\test\gui.test.ts
-
-# 3. Run Python & Go tests
-python -m unittest discover -s packages/zylondb-py/tests
-Push-Location packages\zylondb-go; go test ./...; Pop-Location
-
-# 4. Launch Windows GUI (ZylonDB Studio)
-node packages\zylondb-gui\src\server.ts --open
-```
-
----
-
-## Contributing
-
-Contributions, discussions, bug reports, and architectural feedback are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/FEATURES.md](docs/FEATURES.md) to get started.
-
-## License
-
-ZylonDB is licensed under the MIT License. See [LICENSE](LICENSE) for details.
+- **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) for Windows, Linux, and macOS build & test instructions.
+- **Security:** See [SECURITY.md](SECURITY.md) for vulnerability reporting.
+- **Roadmap & Changelog:** See [ROADMAP.md](ROADMAP.md) and [CHANGELOG.md](CHANGELOG.md).
+- **License:** MIT — see [LICENSE](LICENSE).

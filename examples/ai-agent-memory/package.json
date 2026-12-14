@@ -1,0 +1,13 @@
+{
+  "name": "zylondb-ai-agent-memory-example",
+  "version": "1.0.0",
+  "description": "AI agent persistent memory, hybrid vector+BM25 search, and graph traversal example",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node ./agent-memory.mjs"
+  },
+  "license": "MIT"
+}

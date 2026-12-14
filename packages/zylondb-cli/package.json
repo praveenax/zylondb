@@ -9,5 +9,16 @@
   "scripts": {
     "test": "node --test ./test/cli.test.ts"
   },
-  "license": "MIT"
+  "keywords": ["zylondb", "cli", "repl", "database", "embedded"],
+  "author": "praveen kumar a x",
+  "license": "MIT",
+  "homepage": "https://github.com/praveenax/zylondb#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/praveenax/zylondb.git",
+    "directory": "packages/zylondb-cli"
+  },
+  "bugs": {
+    "url": "https://github.com/praveenax/zylondb/issues"
+  }
 }
